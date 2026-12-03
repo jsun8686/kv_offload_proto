@@ -55,12 +55,18 @@ if(_TARGET STREQUAL "kernel" OR _TARGET STREQUAL "all")
     endif()
     include(${ASCENDC_CMAKE})
 
-    if(NOT ASC_DEVKIT_ROOT)
-        set(ASC_DEVKIT_ROOT "$ENV{HOME}/asc-devkit" CACHE PATH "asc-devkit root for hcomm.h")
+    if(NOT ASC_COMM_ROOT)
+        set(ASC_COMM_ROOT "$ENV{HOME}/asc-comm" CACHE PATH "asc-comm source root for hcomm headers")
     endif()
-    if(NOT EXISTS ${ASC_DEVKIT_ROOT}/include/adv_api/hcomm/hcomm.h)
-        message(FATAL_ERROR "${ASC_DEVKIT_ROOT}/include/adv_api/hcomm/hcomm.h not found, set -DASC_DEVKIT_ROOT")
+    if(NOT EXISTS ${ASC_COMM_ROOT}/include/aicore/hcomm/hcomm.h)
+        message(FATAL_ERROR "${ASC_COMM_ROOT}/include/aicore/hcomm/hcomm.h not found, set -DASC_COMM_ROOT")
     endif()
+    # asc-comm 源码布局 → devkit 兼容布局（configure 期一次性装配，映射同官方 build_package.sh：
+    # include/aicore/hcomm→adv_api/hcomm，src/aicore/hcomm→impl/comm_api/aicore/hcomm，
+    # 使 hcomm.h 的 ../../../impl/comm_api/... 相对回溯在树内闭环）
+    set(HCOMM_COMPAT_DIR ${CMAKE_BINARY_DIR}/hcomm_compat)
+    file(COPY ${ASC_COMM_ROOT}/include/aicore/hcomm/ DESTINATION ${HCOMM_COMPAT_DIR}/include/adv_api/hcomm)
+    file(COPY ${ASC_COMM_ROOT}/src/aicore/hcomm/ DESTINATION ${HCOMM_COMPAT_DIR}/impl/comm_api/aicore/hcomm)
 
 ascendc_fatbin_library(kvc_kernel
 ${CMAKE_CURRENT_SOURCE_DIR}/kvops/kernel/kvc_scatter_rows_alllayer.cpp
@@ -69,12 +75,12 @@ ${CMAKE_CURRENT_SOURCE_DIR}/kvops/kernel/dsa_gather_rmt.cpp
     if(COMMAND ascendc_include_directories)
         ascendc_include_directories(kvc_kernel PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/kvops/kernel
-            ${ASC_DEVKIT_ROOT}/include
+            ${HCOMM_COMPAT_DIR}/include
         )
     else()
         target_include_directories(kvc_kernel PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/kvops/kernel
-            ${ASC_DEVKIT_ROOT}/include
+            ${HCOMM_COMPAT_DIR}/include
         )
     endif()
 endif()

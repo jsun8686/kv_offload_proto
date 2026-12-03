@@ -58,7 +58,8 @@ per-token 回源（每 miss 记录 1152B，与原版 dsa_gather 同粒度）：�
 
 - `ASCEND_MF_STORE_URL` 不需要（本原型走自有 emsd 控制协议，端口 27000/60001）
 - CANN 9.2.1（950PR 实证；`ASCEND_HOME_PATH` 指向安装目录；内核批量数据面依赖 asc-comm v9.2.1 的
-  MakeBatchHandle/BatchCommit/Drain，`ASC_DEVKIT_ROOT` 的 adv_api/hcomm 头文件须与容器内 libhcomm.so 同版本）
+  MakeBatchHandle/BatchCommit/Drain，`~/asc-comm` 源码仓 checkout v9.2.1，须与容器内 libhcomm.so 同版本；
+  内核构建 configure 期自动将 `~/asc-comm` 重排为 devkit 兼容布局拷入 build 树，可用 `-DASC_COMM_ROOT` 覆盖路径）
 - Python ≥3.8 + torch-npu；NPU 进程须能访问 emsd 控制端口
 
 ## 许可证
