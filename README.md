@@ -27,7 +27,7 @@ torchops/ torch_npu 两件套原语挂载（_submit / _result；eager=外层显�
 tests/    test_dsa_gather_rmt（唯一测试：golden 对拍 + 性能矩阵）
 ```
 
-## 快速开始（A5/CANN 9.1.0 单节点）
+## 快速开始（A5/CANN 9.2.1 单节点）
 
 ```bash
 # 0) 构建（资源节点与 NPU 机各执行一次；NPU 机需 source CANN set_env.sh）
@@ -57,7 +57,8 @@ per-token 回源（每 miss 记录 1152B，与原版 dsa_gather 同粒度）：�
 ## 运行前提
 
 - `ASCEND_MF_STORE_URL` 不需要（本原型走自有 emsd 控制协议，端口 27000/60001）
-- CANN 9.1.0（950PR 实证；`ASCEND_HOME_PATH` 指向安装目录）
+- CANN 9.2.1（950PR 实证；`ASCEND_HOME_PATH` 指向安装目录；内核批量数据面依赖 asc-comm v9.2.1 的
+  MakeBatchHandle/BatchCommit/Drain，`ASC_DEVKIT_ROOT` 的 adv_api/hcomm 头文件须与容器内 libhcomm.so 同版本）
 - Python ≥3.8 + torch-npu；NPU 进程须能访问 emsd 控制端口
 
 ## 许可证

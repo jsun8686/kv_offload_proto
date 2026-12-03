@@ -7,44 +7,68 @@
  * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
  * See LICENSE in the root of the software repository for the full text of the License.
  */
- 
+
 #ifndef HCOMM_RES_H
 #define HCOMM_RES_H
- 
+
 #include "hcomm_res_defs.h"
- 
+#include "hcomm_channel.h"
+
 #ifdef __cplusplus
 extern "C" {
-#endif  // __cplusplus
+#endif // __cplusplus
 
-extern HcommResult HcommEndpointCreate(const EndpointDesc *endpoint, EndpointHandle *endpointHandle);
+extern HcommResult HcommEndpointCreate(const EndpointDesc* endpoint, EndpointHandle* endpointHandle);
 
 extern HcommResult HcommEndpointDestroy(EndpointHandle endpointHandle);
 
-extern HcommResult HcommMemReg(EndpointHandle endpointHandle, const char *memTag, const CommMem *mem, HcommMemHandle *memHandle);
+/**
+ * @brief 查询指定设备上的Endpoint描述符数量
+ * @param[in] deviceLogicId NPU设备逻辑ID
+ * @param[out] descNum 返回的Endpoint描述符数量
+ * @return HcommResult 执行结果状态码
+ * @note 典型用法是先调用本接口获取数量，再按该数量申请数组并调用HcommEndpointGetDescs。
+ */
+extern HcommResult HcommEndpointGetDescNum(int32_t deviceLogicId, uint32_t* descNum);
+
+/**
+ * @brief 获取指定设备上的Endpoint描述符
+ * @param[in] deviceLogicId NPU设备逻辑ID
+ * @param[in,out] descNum 入参为endpointDescs数组容量，出参为实际填充的描述符数量
+ * @param[out] endpointDescs 调用方申请的Endpoint描述符数组
+ * @return HcommResult 执行结果状态码；数组容量小于实际Endpoint数量时返回参数错误
+ * @note 推荐按HcommEndpointGetDescNum返回的数量申请数组，并将数组实际容量通过descNum传入。
+ */
+extern HcommResult HcommEndpointGetDescs(int32_t deviceLogicId, uint32_t* descNum, EndpointDesc* endpointDescs);
+
+extern HcommResult
+HcommMemReg(EndpointHandle endpointHandle, const char* memTag, const CommMem* mem, HcommMemHandle* memHandle);
 
 extern HcommResult HcommMemUnreg(EndpointHandle endpointHandle, HcommMemHandle memHandle);
 
-extern HcommResult HcommMemExport(EndpointHandle endpointHandle, HcommMemHandle memHandle, void **memDesc, uint32_t *memDescLen);
+extern HcommResult
+HcommMemExport(EndpointHandle endpointHandle, HcommMemHandle memHandle, void** memDesc, uint32_t* memDescLen);
 
-extern HcommResult HcommMemImport(EndpointHandle endpointHandle, const void *memDesc, uint32_t descLen, CommMem *outMem);
+extern HcommResult
+HcommMemImport(EndpointHandle endpointHandle, const void* memDesc, uint32_t descLen, CommMem* outMem);
 
-extern HcommResult HcommMemUnimport(EndpointHandle endpointHandle, const void *memDesc, uint32_t descLen);
+extern HcommResult HcommMemUnimport(EndpointHandle endpointHandle, const void* memDesc, uint32_t descLen);
 
-extern HcommResult HcommChannelCreate(EndpointHandle endpointHandle, CommEngine engine, HcommChannelDesc *channelDescs,
-    uint32_t channelNum, ChannelHandle *channels);
+extern HcommResult
+HcommThreadAlloc(CommEngine engine, uint32_t threadNum, const uint32_t* notifyNumPerThread, ThreadHandle* threads);
 
-extern HcommResult HcommChannelGetStatus(const ChannelHandle *channelList, uint32_t listNum, int32_t *statusList);
+extern HcommResult HcommThreadFree(const ThreadHandle* threads, uint32_t threadNum);
 
-extern HcommResult HcommChannelDestroy(const ChannelHandle *channels, uint32_t channelNum);
+extern HcommResult HcommEndpointGetListenPort(EndpointHandle endpointHandle, uint32_t* port);
 
-extern HcommResult HcommThreadAlloc(CommEngine engine, uint32_t threadNum, const uint32_t *notifyNumPerThread, ThreadHandle *threads);
+extern HcommResult HcommThreadResGetInfo(ThreadHandle handle, ThreadResType resType, uint32_t infoLen, void** info);
 
-extern HcommResult HcommThreadFree(const ThreadHandle *threads, uint32_t threadNum);
+extern HcommResult
+HcommEndpointCheckFeature(HcommEndpointFeatureType featureType, const EndpointDesc* endpointDesc, bool* value);
 
-extern HcommResult HcommEndpointGetListenPort(EndpointHandle endpointHandle, uint32_t *port);
+extern HcommResult HcommMemAlloc(void** ptr, size_t size);
 
-extern HcommResult HcommEndpointCheckFeature(HcommEndpointFeatureType featureType, const EndpointDesc *endpointDesc, bool *value);
+extern HcommResult HcommMemFree(void* ptr);
 
 #ifdef __cplusplus
 }

@@ -51,7 +51,7 @@ if(_TARGET STREQUAL "kernel" OR _TARGET STREQUAL "all")
     endif()
     set(ASCENDC_CMAKE "$ENV{ASCEND_HOME_PATH}/tools/tikcpp/ascendc_kernel_cmake/ascendc.cmake")
     if(NOT EXISTS ${ASCENDC_CMAKE})
-        message(FATAL_ERROR "${ASCENDC_CMAKE} not found, check CANN(>=9.1) install")
+        message(FATAL_ERROR "${ASCENDC_CMAKE} not found, check CANN(>=9.2.1) install")
     endif()
     include(${ASCENDC_CMAKE})
 

@@ -215,7 +215,7 @@ ret=255`）。与 graph/eager、升/降序、launch 次数均无关；bd=1 作�
 Commit 循环 `ci` 只能为 0；实测恒 ci=1 → 错误码本身证明内核行为已偏离预期语义（ci 编码
 误读 / 内核读到 stale 表 / hcomm device 状态污染使计数错乱，三者未定）。
 
-**根因线索（源码实证，hcomm=D:\code\hcomm，与 NPU 9.1.0 二进制行号精确一致）**：
+**根因线索（源码实证，hcomm=D:\code\hcomm，与当时 NPU 9.1.0 二进制行号精确一致；基线已迁 9.2.1，行号仅供历史对照）**：
 - `AicpuTsChannelHelper::g_BinHandle`（静态全局，仅 AICPU/AICPU_TS 引擎路径赋值）——
   我们全程 `COMM_ENGINE_AIV` → 恒 null → `HcommChannelDestroy` 内
   `if (!deviceHandles.empty() && binHandle)` 静默跳过 `ChannelKernelDestroy`
