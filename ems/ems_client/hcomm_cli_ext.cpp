@@ -39,6 +39,28 @@ const char *TsNow()
     return buf;
 }
 
+// HcommChannelGetStatus 出参状态名（9.2.1 契约：≥2 均为建链失败，新增状态只许尾部追加；
+// 4=本端资源不足 / 5=对端资源不足为 v9.2.x 新增终态，判敛必须按 >= 2 而非枚举穷举）
+const char *ChannelStatusName(int32_t s)
+{
+    switch (s) {
+        case 0:
+            return "READY";
+        case 1:
+            return "CONNECTING";
+        case 2:
+            return "FAILED";
+        case 3:
+            return "TIMEOUT";
+        case 4:
+            return "RES_LOC_UNAVAIL";
+        case 5:
+            return "RES_RMT_UNAVAIL";
+        default:
+            return "UNKNOWN";
+    }
+}
+
 struct DynApi {
     int32_t (*aclrtSetDevice)(int32_t);
     int32_t (*aclrtGetPhyDevIdByLogicDevId)(int32_t, int32_t *);
@@ -236,8 +258,9 @@ py::tuple cli_link_channel(const std::string &peerDescBytes, uint16_t hcommPort,
         throw std::runtime_error("ChannelCreate(client) ret=" + std::to_string(ret) + " port=" +
                                  std::to_string(hcommPort));
     }
-    // 状态语义（对齐 MemFabric hcomm_api_wrapper）：READY=0 / IN_PROGRESS=1 / FAILED=2 / TIMEOUT=3。
-    // 只认 0 会把 FAILED/TIMEOUT 吞成"等满超时"，握手失败的真实原因不可见——必须区分并报出。
+    // 状态语义（9.2.1 对外契约）：0=READY / 1=CONNECTING，>=2 均为建链失败终态：
+    // 2=FAILED / 3=TIMEOUT / 4=RES_LOC_UNAVAIL(本端资源不足) / 5=RES_RMT_UNAVAIL(对端资源不足，v9.2.x 新增)。
+    // 只认 0 会把失败终态吞成"等满超时"，握手失败的真实原因不可见——必须按 >=2 区分并报出。
     // 联调插桩：状态翻转即打时间戳（区分耗时在 Create 内部还是轮询期；轮询间隔 100ms）
     int32_t lastStatus = -99;
     for (uint32_t waited = 0; waited < readyTimeoutSec * 10U; waited++) {
@@ -256,10 +279,10 @@ py::tuple cli_link_channel(const std::string &peerDescBytes, uint16_t hcommPort,
             printf("[cli] channel READY, port=%u channel=0x%llx\n", hcommPort, (unsigned long long)channel);
             return py::make_tuple(static_cast<uint64_t>(channel), status);
         }
-        if (status == 2 || status == 3) {  // FAILED / TIMEOUT：终态，立即报错带状态值
+        if (status >= 2) {  // 失败终态（FAILED/TIMEOUT/资源不足），立即报错带状态值
             (void)g_api.HcommChannelDestroy(&channel, 1);
-            throw std::runtime_error(std::string("channel handshake ") + (status == 2 ? "FAILED" : "TIMEOUT") +
-                                     ", port=" + std::to_string(hcommPort));
+            throw std::runtime_error(std::string("channel handshake ") + ChannelStatusName(status) +
+                                     " (status=" + std::to_string(status) + "), port=" + std::to_string(hcommPort));
         }
         usleep(100 * 1000);
     }
@@ -336,7 +359,7 @@ std::vector<uint64_t> cli_link_channels(const std::string &peerDescBytes, uint16
             if (statuses[i] != 0) {
                 allReady = false;
             }
-            if (statuses[i] == 2 || statuses[i] == 3) {
+            if (statuses[i] >= 2) {  // 失败终态：FAILED/TIMEOUT/RES_LOC/RES_RMT（9.2.1 契约 >=2 即失败）
                 anyTerminal = true;
                 terminalIdx = static_cast<int32_t>(i);
                 terminalStatus = statuses[i];
@@ -359,13 +382,13 @@ std::vector<uint64_t> cli_link_channels(const std::string &peerDescBytes, uint16
             }
             return handles;
         }
-        if (anyTerminal) {  // 任一 FAILED/TIMEOUT：终态，销毁整批并报出
+        if (anyTerminal) {  // 任一失败终态（>=2）：销毁整批并报出
             for (uint32_t i = 0; i < count; ++i) {
                 (void)g_api.HcommChannelDestroy(&channels[i], 1);
             }
             throw std::runtime_error("channel[" + std::to_string(terminalIdx) + "] handshake " +
-                                     (terminalStatus == 2 ? "FAILED" : "TIMEOUT") + ", portBase=" +
-                                     std::to_string(hcommPort));
+                                     ChannelStatusName(terminalStatus) + " (status=" +
+                                     std::to_string(terminalStatus) + "), portBase=" + std::to_string(hcommPort));
         }
         usleep(100 * 1000);
     }

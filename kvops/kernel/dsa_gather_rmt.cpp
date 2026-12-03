@@ -23,7 +23,7 @@
  * 错误码：0x100+=Init、0x2xx=kv 追加（xx=pair 低位，[16:24]=hcomm ret）、
  *        0x3xx=rope 追加、0x400+=MakeBatchHandle（[16:24]=区域 0=kv/1=rope）、
  *        0x5xx=BatchCommit（[24]=slot）、0x6xx=Drain（[24]=slot，[16]=区域）、
- *        0x182=通道超上限。
+ *        0x182=通道超上限、0x183=rope 相通道未登记（防御，逻辑不可达）。
  */
 
 #include "kvc_common.h"
@@ -33,9 +33,14 @@ namespace {
 
 constexpr uint32_t KVC_MAX_RMT_CH = 8;        // 单核去重通道上限（与旧版一致）
 constexpr uint32_t KVC_BATCH_BUF_SIZE = 2048; // 每 batch handle 的 WQE 准备缓冲（字节），
-                                              // 须小于 SQ 容量字节数（默认 SQ 2K WQE ≫ 32 WQEBB）
+                                              // 须小于 SQ 容量（impl 默认 jetty sqDepth=8192，WQEBB 口径更宽）
 constexpr uint32_t KVC_BATCH_WQEBB_LIMIT = KVC_BATCH_BUF_SIZE / 64; // 单批提交 WQEBB 上限；
                                               // 单 SGE 批量 WQE 恰 1 WQEBB，追加计数达限即 BatchCommit
+constexpr uint32_t KVC_BATCH_DRAIN_LIMIT = 512; // 已提交未 Drain 的在途 WQEBB 阈值（触发即 Drain，含当批
+                                              // 在途上限 512+32）。impl 契约"多批 commit 后一次 Drain 由
+                                              // 调用方保证 SQ/CQ 不溢出"——BatchCommit 只查单批 < sqDepth
+                                              // 不查累积在途；界住单核极端集中分布。正常分档（~44 WQEBB/
+                                              // 通道）永不触发，仅极端路径保险
 
 // pair 解析结果：校验通过且 miss 时填充，调用方据此追加批量读
 struct RmtPairInfo {
@@ -179,6 +184,8 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
     BatchHandle<ChannelHandle> ropeBh[KVC_MAX_RMT_CH]{};
     uint32_t kvPending[KVC_MAX_RMT_CH] = {0};
     uint32_t ropePending[KVC_MAX_RMT_CH] = {0};
+    uint32_t kvCommitted[KVC_MAX_RMT_CH] = {0};   // 已提交未 Drain 的在途 WQEBB（阈值触发即 Drain）
+    uint32_t ropeCommitted[KVC_MAX_RMT_CH] = {0};
     bool kvActive[KVC_MAX_RMT_CH] = {false};
     bool ropeActive[KVC_MAX_RMT_CH] = {false};
     uint64_t copied = 0;
@@ -236,6 +243,17 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
                 return;
             }
             kvPending[slot] = 0;
+            kvCommitted[slot] += KVC_BATCH_WQEBB_LIMIT;
+            if (kvCommitted[slot] >= KVC_BATCH_DRAIN_LIMIT) {  // 在途界护（此时 preSqCnt==0，满足 Drain 前置）
+                ret = hcomm.template Drain<PIPE_MTE3>(kvBh[slot]);
+                if (ret != 0) {
+                    KvcStatusFinish(w, 0x600 + (static_cast<uint64_t>(slot) << 24) + (0ULL << 16) +
+                                           (static_cast<uint64_t>(ret) & 0xFFFF));
+                    KvcKernelEpilogue();
+                    return;
+                }
+                kvCommitted[slot] = 0;
+            }
         }
         copied++;
     }
@@ -260,6 +278,11 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
                 continue;
             }
             const int32_t slot = RmtChSlot(rmtChs, rmtChCnt, rp.ch);  // 通道表已在 kv 相建全
+            if (slot < 0) {  // 防御兜底：两相同遍历同解析，逻辑不可达；防回归静默越界
+                KvcStatusFinish(w, 0x183);
+                KvcKernelEpilogue();
+                return;
+            }
             if (ropeBh[slot].channelHandle == 0U) {
                 ropeBh[slot] = hcomm.MakeBatchHandle(rp.ch, batchBase[(slot * 2 + 1) * KVC_BATCH_BUF_SIZE],
                                                      KVC_BATCH_BUF_SIZE, rp.srcRope);
@@ -281,11 +304,22 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
                 ret = hcomm.BatchCommit(ropeBh[slot]);
                 if (ret != 0) {
                     KvcStatusFinish(w, 0x500 + (static_cast<uint64_t>(slot) << 24) +
-                                       (static_cast<uint64_t>(ret) & 0xFFFFFF));
+                                           (static_cast<uint64_t>(ret) & 0xFFFFFF));
                     KvcKernelEpilogue();
                     return;
                 }
                 ropePending[slot] = 0;
+                ropeCommitted[slot] += KVC_BATCH_WQEBB_LIMIT;
+                if (ropeCommitted[slot] >= KVC_BATCH_DRAIN_LIMIT) {  // 在途界护（同 kv 相）
+                    ret = hcomm.template Drain<PIPE_MTE3>(ropeBh[slot]);
+                    if (ret != 0) {
+                        KvcStatusFinish(w, 0x600 + (static_cast<uint64_t>(slot) << 24) + (1ULL << 16) +
+                                               (static_cast<uint64_t>(ret) & 0xFFFF));
+                        KvcKernelEpilogue();
+                        return;
+                    }
+                    ropeCommitted[slot] = 0;
+                }
             }
         }
         for (uint32_t slot = 0; slot < rmtChCnt; ++slot) {
@@ -314,6 +348,11 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
             }
         }
         if (ropeActive[slot]) {
+            if (kvActive[slot]) {  // rope handle 的 cqTail 快照建于创建时刻（早于 kv 最终 Drain），
+                // 对齐到 kv 已消费位置，免 rope Drain 从旧快照起重复回扫 kv 的 CQE（PollBatchCq 以
+                // handle.cursor.cqTail 为起点，impl hcomm_aiv_urma.h:840）
+                ropeBh[slot].cursor.cqTail = kvBh[slot].cursor.cqTail;
+            }
             int32_t ret = hcomm.template Drain<PIPE_MTE3>(ropeBh[slot]);
             if (ret != 0) {
                 KvcStatusFinish(w, 0x600 + (static_cast<uint64_t>(slot) << 24) + (1ULL << 16) +

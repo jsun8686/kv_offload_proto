@@ -17,8 +17,12 @@
 
 namespace {
 
-constexpr uint32_t KVC_BATCH_BUF_SIZE = 2048;  // WQE 准备缓冲（字节），须小于 SQ 容量字节数
-constexpr uint32_t KVC_BATCH_WQEBB_LIMIT = KVC_BATCH_BUF_SIZE / 64;  // 单批提交 WQEBB 上限（单 SGE WQE 恰 1 WQEBB）
+constexpr uint32_t KVC_BATCH_BUF_SIZE = 2048; // WQE 准备缓冲（字节），须小于 SQ 容量（impl 默认 jetty
+                                             // sqDepth=8192，WQEBB 口径更宽）
+constexpr uint32_t KVC_BATCH_WQEBB_LIMIT = KVC_BATCH_BUF_SIZE / 64; // 单批提交 WQEBB 上限（单 SGE WQE 恰 1 WQEBB）
+constexpr uint32_t KVC_BATCH_DRAIN_LIMIT = 512; // 已提交未 Drain 的在途 WQEBB 阈值：impl 契约"多批 commit
+                                                // 后一次 Drain 由调用方保证 SQ/CQ 不溢出"，行总数无上界，
+                                                // 触发即 Drain 界住在途 ≤ 512+32
 
 }  // namespace
 
@@ -77,6 +81,7 @@ extern "C" __global__ __aicore__ void kvc_scatter_rows_alllayer(uint64_t channel
 
     BatchHandle<ChannelHandle> bh{};  // impl 契约：创建失败为 channelHandle=0 的空 handle
     uint32_t pending = 0;
+    uint32_t committed = 0;  // 已提交未 Drain 的在途 WQEBB（阈值触发即 Drain，防 SQ/CQ 溢出）
     uint64_t queued = 0;
     for (uint32_t l = 0; l < args->layerNum; l++) {
         const uint64_t srcLayer = args->srcLayer0Base + static_cast<uint64_t>(l) * args->srcLayerStride;
@@ -117,6 +122,18 @@ extern "C" __global__ __aicore__ void kvc_scatter_rows_alllayer(uint64_t channel
                     return;
                 }
                 pending = 0;
+                committed += KVC_BATCH_WQEBB_LIMIT;
+                if (committed >= KVC_BATCH_DRAIN_LIMIT) {  // 在途界护：旧单条路径有逐请求溢出检查
+                    // （PollCqWhenSqOverflow），批量路径由调用方自查——行总数无上界，
+                    // 达阈值即 Drain（此时 preSqCnt==0，满足前置）
+                    ret = hcomm.template Drain<PIPE_MTE3>(bh);
+                    if (ret != 0) {
+                        KvcStatusFinish(w, 0x500 + static_cast<uint64_t>(ret));
+                        KvcKernelEpilogue();
+                        return;
+                    }
+                    committed = 0;
+                }
             }
         }
     }

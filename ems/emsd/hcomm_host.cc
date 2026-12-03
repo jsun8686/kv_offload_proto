@@ -377,13 +377,13 @@ int EmsdHcomm::LinkServer(uint32_t segIndex, const uint8_t *peerDesc, uint32_t p
                     if (statuses[c] != 0) {
                         allReady = false;
                     }
-                    if (statuses[c] == 2 || statuses[c] == 3) {  // FAILED / TIMEOUT 终态
+                    if (statuses[c] >= 2) {  // 失败终态：2=FAILED/3=TIMEOUT/4=本端资源不足/5=对端资源不足（9.2.1 契约 >=2 即失败）
                         anyTerminal = true;
                     }
                 }
                 if (anyFlip || i % 10 == 0) {
-                    printf("[emsd] %s chStatus poolId=%u segIndex=%u r=%d (0=READY 1=IN_PROGRESS 2=FAILED "
-                           "3=TIMEOUT):",
+                    printf("[emsd] %s chStatus poolId=%u segIndex=%u r=%d (0=READY 1=IN_PROGRESS >=2=FAIL: "
+                           "2=FAILED 3=TIMEOUT 4=RES_LOC 5=RES_RMT):",
                            TsNow(), poolId, segIdx, r);
                     for (uint32_t c = 0; c < n; ++c) {
                         printf(" [%u]=%d", c, statuses[c]);
