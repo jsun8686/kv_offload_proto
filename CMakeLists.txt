@@ -39,6 +39,10 @@ if(_TARGET STREQUAL "kernel" OR _TARGET STREQUAL "all")
     if(NOT DEFINED ENV{ASCEND_HOME_PATH})
         message(FATAL_ERROR "ASCEND_HOME_PATH not set, please source CANN set_env.sh first (kernel target)")
     endif()
+    # 先定格 CANN 根为普通变量：CANN 的 ascendc.cmake 在 include 过程中会改写
+    # ENV{ASCEND_HOME_PATH}（实测 include 后 $ENV 展开的 EXISTS 判假、include 前同款检查通过），
+    # 此后只引用 ${CANN_ROOT}，不再触碰任何 $ENV。
+    set(CANN_ROOT "$ENV{ASCEND_HOME_PATH}")
     if(NOT DEFINED SOC_VERSION)
         set(SOC_VERSION "ascend950pr_9599" CACHE STRING "SoC version for ascendc fatbin build")
     endif()
@@ -46,44 +50,26 @@ if(_TARGET STREQUAL "kernel" OR _TARGET STREQUAL "all")
         if(DEFINED ENV{ASCEND_CANN_PACKAGE_PATH})
             set(ASCEND_CANN_PACKAGE_PATH "$ENV{ASCEND_CANN_PACKAGE_PATH}")
         else()
-            set(ASCEND_CANN_PACKAGE_PATH "$ENV{ASCEND_HOME_PATH}")
+            set(ASCEND_CANN_PACKAGE_PATH "${CANN_ROOT}")
         endif()
     endif()
-    set(ASCENDC_CMAKE "$ENV{ASCEND_HOME_PATH}/tools/tikcpp/ascendc_kernel_cmake/ascendc.cmake")
+    set(ASCENDC_CMAKE "${CANN_ROOT}/tools/tikcpp/ascendc_kernel_cmake/ascendc.cmake")
     if(NOT EXISTS ${ASCENDC_CMAKE})
         message(FATAL_ERROR "${ASCENDC_CMAKE} not found, check CANN(>=9.2.1) install")
     endif()
     include(${ASCENDC_CMAKE})
 
-    # asccomm 头来源（内核 asc::asccomm 数据面，样例15 同款链）：
-    # 1) CANN devkit（9.3.0 正式随包）：$ASCEND_HOME_PATH/asc/include/comm_api/aicore/asccomm/asccomm.h，
-    #    其相对回溯的 impl/ 在 devkit 树内闭环；
-    # 2) beta.1 无 asccomm → 本地拼装的 toolkit 风格头文件树（asc-comm 仓拼出，见样例15）：
-    #    默认 ~/asc-extra/asc（须含 include/comm_api/aicore/asccomm 与兄弟 impl/ 树），-DASC_EXTRA_ROOT 覆盖。
-    # 两种来源均补 CANN 主 include：asc/include/c_api/defs/type.h 依赖 version/asc_devkit_version.h，
-    # 该头只在 $ASCEND_HOME_PATH/include/version/ 下（beta 包未随 asc/ 暴露），须显式加 -I。
-    set(ASCCOMM_INCLUDE_DIRS "")
-    set(ASCCOMM_FOUND OFF)
-    if(EXISTS "$ENV{ASCEND_HOME_PATH}/asc/include/comm_api/aicore/asccomm/asccomm.h")
-        list(APPEND ASCOMM_INCLUDE_DIRS "$ENV{ASCEND_HOME_PATH}/asc/include/comm_api/aicore")
-        set(ASCCOMM_FOUND ON)
-    else()
-        if(NOT ASC_EXTRA_ROOT)
-            set(ASC_EXTRA_ROOT "$ENV{HOME}/asc-extra/asc" CACHE PATH
-                "toolkit-style assembled asccomm header tree root (include/ + impl/ siblings)")
-        endif()
-        if(EXISTS "${ASC_EXTRA_ROOT}/include/comm_api/aicore/asccomm/asccomm.h")
-            list(APPEND ASCOMM_INCLUDE_DIRS "${ASC_EXTRA_ROOT}/include/comm_api/aicore")
-            set(ASCCOMM_FOUND ON)
-        endif()
-    endif()
-    if(NOT ASCOMM_FOUND)
-        message(FATAL_ERROR "asccomm/asccomm.h not found: CANN devkit 无 asccomm（beta.1），且 "
-            "拼装树缺 ${ASC_EXTRA_ROOT}/include/comm_api/aicore/asccomm/asccomm.h——按样例15 拼装头"
-            "文件树（include/ + impl/ 兄弟布局）或 -DASC_EXTRA_ROOT=<root> 指定")
-    endif()
-    if(EXISTS "$ENV{ASCEND_HOME_PATH}/include/version/asc_devkit_version.h")
-        list(APPEND ASCOMM_INCLUDE_DIRS "$ENV{ASCEND_HOME_PATH}/include")
+    # asccomm 唯一来源：CANN 标准落位（对齐官方 asc-comm scripts/package/build_package.sh 布局）——
+    #   $ASCEND_HOME_PATH/asc/include/comm_api/aicore/asccomm（公共头）
+    #   $ASCEND_HOME_PATH/asc/impl/comm_api/aicore/asccomm（impl 树，asccomm.h 相对回溯依赖）
+    # beta.1 未随包，按布局手工放置两棵树；另补 ${CANN_ROOT}/include 供
+    # asc/include/c_api/defs/type.h 依赖的 version/asc_devkit_version.h（beta 包只在 include/version/）。
+    set(ASCCOMM_INC "${CANN_ROOT}/asc/include/comm_api/aicore")
+    if(NOT EXISTS "${ASCCOMM_INC}/asccomm/asccomm.h")
+        message(FATAL_ERROR "asccomm/asccomm.h not found: ${ASCCOMM_INC}/asccomm/asccomm.h\n"
+            "按 CANN 标准布局放置（对齐 asc-comm scripts/package/build_package.sh）：\n"
+            "  cp -r <asc-comm>/include/aicore/asccomm $ASCEND_HOME_PATH/asc/include/comm_api/aicore/\n"
+            "  cp -r <asc-comm>/src/aicore/asccomm     $ASCEND_HOME_PATH/asc/impl/comm_api/aicore/")
     endif()
 
     ascendc_fatbin_library(kvc_kernel
@@ -93,12 +79,14 @@ ${CMAKE_CURRENT_SOURCE_DIR}/kvops/kernel/dsa_gather_rmt.cpp
     if(COMMAND ascendc_include_directories)
         ascendc_include_directories(kvc_kernel PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/kvops/kernel
-            ${ASCCOMM_INCLUDE_DIRS}
+            ${ASCCOMM_INC}
+            ${CANN_ROOT}/include
         )
     else()
         target_include_directories(kvc_kernel PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/kvops/kernel
-            ${ASCCOMM_INCLUDE_DIRS}
+            ${ASCCOMM_INC}
+            ${CANN_ROOT}/include
         )
     endif()
 endif()

@@ -15,33 +15,28 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 
 def _asccomm_host_include_dirs():
     """asc::asccomm host 头（asccomm/asccomm_host.h 及其 hcomm/hccl/acl 依赖链）的 include 根
-    集合，样例15 同款链：CANN devkit 优先（9.3.0 正式随包），beta.1 回退本地拼装树
-    （默认 ~/asc-extra/asc，可用 ASC_EXTRA_ROOT 覆盖；须含 include/comm_api/aicore/asccomm
-    与兄弟 impl/ 树）。返回真实存在的目录列表；asccomm_host.h 缺失时构建期显性报错。"""
+    集合，只认 CANN 标准落位（对齐 asc-comm scripts/package/build_package.sh 布局）；beta.1
+    未随包，须已按布局手工放置（asc/include/comm_api/aicore/asccomm + 兄弟 asc/impl 树）。
+    返回真实存在的目录列表；asccomm_host.h 缺失时构建期显性报错。"""
     ascend = os.environ.get("ASCEND_HOME_PATH", "")
-    extra = os.environ.get("ASC_EXTRA_ROOT",
-                           os.path.join(os.path.expanduser("~"), "asc-extra", "asc"))
+    if not ascend:
+        raise RuntimeError("ASCEND_HOME_PATH not set: source CANN set_env.sh 后重试（cli ext 编译依赖）")
     arch = platform.machine() or "aarch64"
-    cands = []
-    if ascend:
-        cands += [
-            os.path.join(ascend, "asc", "include", "comm_api", "aicore"),
-            os.path.join(ascend, "asc", "include", "comm_api"),
-            os.path.join(ascend, arch + "-linux", "pkg_inc"),
-            os.path.join(ascend, arch + "-linux", "include"),
-            os.path.join(ascend, arch + "-linux", "include", "hcomm"),
-            os.path.join(ascend, "include"),
-        ]
-    cands += [
-        os.path.join(extra, "include", "comm_api", "aicore"),
-        os.path.join(extra, "include", "comm_api"),
+    cands = [
+        os.path.join(ascend, "asc", "include", "comm_api", "aicore"),
+        os.path.join(ascend, "asc", "include", "comm_api"),
+        os.path.join(ascend, arch + "-linux", "pkg_inc"),
+        os.path.join(ascend, arch + "-linux", "include"),
+        os.path.join(ascend, arch + "-linux", "include", "hcomm"),
+        os.path.join(ascend, "include"),
     ]
     dirs = [d for d in cands if os.path.isdir(d)]
     if not any(os.path.isfile(os.path.join(d, "asccomm", "asccomm_host.h")) for d in dirs):
         raise RuntimeError(
             "asccomm/asccomm_host.h not found (cli ext 需要 asc::make_multi_channel_handle)："
-            "source CANN set_env.sh 后重试；beta.1 无 asccomm 时按样例15 拼装 toolkit 风格头文件树"
-            "（默认 ~/asc-extra/asc，可用 ASC_EXTRA_ROOT 覆盖）")
+            "按 CANN 标准布局放置（对齐 asc-comm scripts/package/build_package.sh）：\n"
+            "  cp -r <asc-comm>/include/aicore/asccomm $ASCEND_HOME_PATH/asc/include/comm_api/aicore/\n"
+            "  cp -r <asc-comm>/src/aicore/asccomm     $ASCEND_HOME_PATH/asc/impl/comm_api/aicore/")
     return dirs
 
 
