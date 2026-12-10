@@ -238,15 +238,17 @@ uint64_t kv_peek_status(uint64_t statusAddr)
     return v;
 }
 
-void kv_export_seg_alllayer(uint64_t channel, uint64_t segBase, uint32_t perLayerSegRows, uint32_t rowBytes,
-                            uint32_t rowLo, uint32_t rowCnt, uint32_t layerNum, uint64_t srcLayer0Base,
-                            uint64_t srcLayerStride, uint32_t stripeRows, uint32_t nodeNum, uint32_t myNode,
-                            uint64_t status, uint64_t stream, uint32_t blockDim)
+// 单 launch 全段路由导出（D2d）：mc_tbl [blockDim] 每核 multi_channel_handle +
+// seg_base_tbl [node_num] 段基址表；行区间按核均分，行→段 KvcNodeOf 核内路由。
+void kv_export_alllayer(uint64_t mcTbl, uint64_t segBaseTbl, uint32_t perLayerSegRows, uint32_t rowBytes,
+                        uint32_t rowLo, uint32_t rowCnt, uint32_t layerNum, uint64_t srcLayer0Base,
+                        uint64_t srcLayerStride, uint32_t stripeRows, uint32_t nodeNum, uint64_t status,
+                        uint64_t stream, uint32_t blockDim)
 {
     EnsureInited();
     KvcScatterAllArgs args{};
-    args.channel = channel;
-    args.segBase = segBase;
+    args.mcTable = mcTbl;
+    args.segBaseTbl = segBaseTbl;
     args.srcLayer0Base = srcLayer0Base;
     args.srcLayerStride = srcLayerStride;
     args.status = status;
@@ -257,9 +259,8 @@ void kv_export_seg_alllayer(uint64_t channel, uint64_t segBase, uint32_t perLaye
     args.layerNum = layerNum;
     args.stripeRows = stripeRows;
     args.nodeNum = nodeNum;
-    args.myNode = myNode;
     if (rt.aclrtMemset(reinterpret_cast<void *>(status), blockDim * 64, 0, blockDim * 64) != 0) {
-        throw std::runtime_error("export_seg_alllayer status memset failed, status=" + std::to_string(status) +
+        throw std::runtime_error("export_alllayer status memset failed, status=" + std::to_string(status) +
                                  " bytes=" + std::to_string(blockDim * 64));
     }
     LaunchCommon(g_fnScatterAll, &args, sizeof(args), blockDim, stream);
@@ -267,12 +268,12 @@ void kv_export_seg_alllayer(uint64_t channel, uint64_t segBase, uint32_t perLaye
 
 void kv_dsa_gather_rmt(uint64_t residentKv, uint64_t residentRope, uint64_t residentBlockTable,
                        uint64_t hostBlockTable, uint64_t requestPoolIndices, uint64_t topkTokenPositions,
-                       uint64_t residentSlots, uint64_t missMask, uint64_t rmtChannel, uint64_t rmtKvAddr,
-                       uint64_t rmtRopeAddr, uint64_t status, uint32_t numRequests, uint32_t queryCount,
-                       uint32_t blockSize, uint32_t kvDim, uint32_t ropeDim, uint32_t kvElemSize,
-                       uint32_t ropeElemSize, uint32_t hostPoolCapacity, uint32_t hostTableWidth,
-                       uint32_t residentTableWidth, uint32_t hostBlkNum, uint32_t residentBlkNum,
-                       uint64_t stream, uint32_t blockDim)
+                       uint64_t residentSlots, uint64_t missMask, uint64_t rmtMultiChannels,
+                       uint64_t rmtChannelIdx, uint64_t rmtKvAddr, uint64_t rmtRopeAddr, uint64_t status,
+                       uint32_t numRequests, uint32_t queryCount, uint32_t blockSize, uint32_t kvDim,
+                       uint32_t ropeDim, uint32_t kvElemSize, uint32_t ropeElemSize, uint32_t hostPoolCapacity,
+                       uint32_t hostTableWidth, uint32_t residentTableWidth, uint32_t hostBlkNum,
+                       uint32_t residentBlkNum, uint64_t stream, uint32_t blockDim)
 {
     EnsureInited();
     if (blockSize == 0 || queryCount == 0 || numRequests == 0) {
@@ -293,7 +294,8 @@ void kv_dsa_gather_rmt(uint64_t residentKv, uint64_t residentRope, uint64_t resi
     args.topkTokenPositions = topkTokenPositions;
     args.residentSlots = residentSlots;
     args.missMask = missMask;
-    args.rmtChannel = rmtChannel;
+    args.rmtMultiChannels = rmtMultiChannels;
+    args.rmtChannelIdx = rmtChannelIdx;
     args.rmtKvAddr = rmtKvAddr;
     args.rmtRopeAddr = rmtRopeAddr;
     args.status = status;
@@ -333,19 +335,18 @@ PYBIND11_MODULE(_kvops, m)
     m.def("alloc_status", &kv_alloc_status, py::arg("count"));
     m.def("poll_status", &kv_poll_status, py::arg("status_addr"), py::arg("timeout_us") = -1);
     m.def("peek_status", &kv_peek_status, py::arg("status_addr"));
-    m.def("export_seg_alllayer", &kv_export_seg_alllayer, py::arg("channel"), py::arg("seg_base"),
+    m.def("export_alllayer", &kv_export_alllayer, py::arg("mc_tbl"), py::arg("seg_base_tbl"),
           py::arg("per_layer_seg_rows"), py::arg("row_bytes"), py::arg("row_lo"), py::arg("row_cnt"),
           py::arg("layer_num"), py::arg("src_layer0_base"), py::arg("src_layer_stride"), py::arg("stripe_rows"),
-          py::arg("node_num"), py::arg("my_node"), py::arg("status"), py::arg("stream") = 0,
-          py::arg("block_dim") = 1);
+          py::arg("node_num"), py::arg("status"), py::arg("stream") = 0, py::arg("block_dim") = 1);
     m.def("dsa_gather_rmt", &kv_dsa_gather_rmt, py::arg("resident_kv"), py::arg("resident_rope"),
           py::arg("resident_block_table"), py::arg("host_block_table"), py::arg("request_pool_indices"),
           py::arg("topk_token_positions"), py::arg("resident_slots"), py::arg("miss_mask"),
-          py::arg("rmt_channel"), py::arg("rmt_kv_addr"), py::arg("rmt_rope_addr"), py::arg("status"),
-          py::arg("num_requests"), py::arg("query_count"), py::arg("block_size"), py::arg("kv_dim"),
-          py::arg("rope_dim"), py::arg("kv_elem_size"), py::arg("rope_elem_size"),
-          py::arg("host_pool_capacity"), py::arg("host_table_width"), py::arg("resident_table_width"),
-          py::arg("host_blk_num"), py::arg("resident_blk_num"), py::arg("stream") = 0,
-          py::arg("block_dim") = 1);
+          py::arg("rmt_multi_channels"), py::arg("rmt_channel_idx"), py::arg("rmt_kv_addr"),
+          py::arg("rmt_rope_addr"), py::arg("status"), py::arg("num_requests"), py::arg("query_count"),
+          py::arg("block_size"), py::arg("kv_dim"), py::arg("rope_dim"), py::arg("kv_elem_size"),
+          py::arg("rope_elem_size"), py::arg("host_pool_capacity"), py::arg("host_table_width"),
+          py::arg("resident_table_width"), py::arg("host_blk_num"), py::arg("resident_blk_num"),
+          py::arg("stream") = 0, py::arg("block_dim") = 1);
     m.def("close", &kv_close);
 }

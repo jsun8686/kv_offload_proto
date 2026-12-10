@@ -11,9 +11,11 @@
 #include <cstdint>
 
 // ── 全层导出（EmsPool.export_full_rmt_pool 数据链）：HBM → 远端段，行交错多节点分发 ──
+// 单 launch 全段路由（D2d）：每核持自己的 multi_channel_handle，行→段由 KvcNodeOf 核内
+// 直算，目的段基址经 segBaseTbl 表下发；行区间按核均分（尾核 +1），核间零依赖。
 struct KvcScatterAllArgs {
-    uint64_t channel;
-    uint64_t segBase;
+    uint64_t mcTable;         // [blockDim] 每核 multi_channel_handle（int64 表，rmt_multi_channels）
+    uint64_t segBaseTbl;      // [nodeNum] 每段远端基址（int64 表）
     uint64_t srcLayer0Base;   // HBM 层 0 基址
     uint64_t srcLayerStride;  // HBM 层跨距（字节）
     uint64_t status;
@@ -24,7 +26,6 @@ struct KvcScatterAllArgs {
     uint32_t layerNum;
     uint32_t stripeRows;
     uint32_t nodeNum;
-    uint32_t myNode;
     uint32_t reserved;
 };
 
@@ -38,7 +39,8 @@ struct DsaGatherRmtArgs {
     uint64_t topkTokenPositions; // [numReq, queryCount] int32 源 token 位置
     uint64_t residentSlots;      // [numReq, queryCount] int32 目标 slot（lookup 输出）
     uint64_t missMask;           // [numReq, queryCount] int32 唯一搬运开关（1=miss 才搬）
-    uint64_t rmtChannel;         // [P_src] int64 源物理块→ChannelHandle（真实值，无 0 语义）
+    uint64_t rmtMultiChannels;   // [nCore] int64 每核 multi_channel_handle（D2d per-core endpoint）
+    uint64_t rmtChannelIdx;      // [P_src] int64 源物理块→段号（get_handle_ref 的 channel_idx）
     uint64_t rmtKvAddr;          // [P_src] int64 源物理块→远端 kv 区基址（块内 [BS, kvDim] 连续）
     uint64_t rmtRopeAddr;        // [P_src] int64 源物理块→远端 rope 区基址（块内连续）
     uint64_t status;             // 每核 64B 槽（statusGm + blockIdx*64，kvc_common 协议）
@@ -55,7 +57,7 @@ struct DsaGatherRmtArgs {
     uint32_t hostBlkNum;         // 源物理块数（host 池 dim0，越界防御）
     uint32_t residentBlkNum;     // 目标物理块数（resident 池 dim0）
     uint32_t residentInit;       // 0=dense decode 布局（V1）；1=紧凑初始化布局（预留）
-    uint32_t reserved;
+    uint32_t reserved;           // 对齐保留（表入参可靠性由 host 侧 export 全量校验保证）
 };
 
 #endif  // KVC_ARGS_H

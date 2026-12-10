@@ -1,18 +1,18 @@
 ﻿# coding=utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
 # KV offload prototype is licensed under Mulan PSL v2.
-"""dsa_gather_rmt 的 torch 层实现（13 参张量 → 26 参 pybind 适配）。
+"""dsa_gather_rmt 的 torch 层实现（张量组 → pybind 适配，D2d 表组 rmt_multi_channels+rmt_channel_idx）。
 
 两件套原语（torch_npu 属性挂载，地位对等）：
   submit：纯提交（校验 → 池化 status 槽 → launch），立即返回——capture 天然安全（无 host
           阻塞/无 malloc），NPUGraph 捕获区间内调用本层即可（姿势：torch.npu.graph(
-          auto_dispatch_capture=True)，Step1 实证 HostArgs launch 可被记录）。
+          auto_dispatch_capture=True），实证 HostArgs launch 可被记录）。
   result：纯读（零等待零同步——调用方须已 torch.npu.synchronize()）：逐核 peek status，
           完成位契约校验（未同步的误用在此显性报错）+ 错误码校验。
 
 调用纪律：
   eager 语义 = 调用方显式三件组合：h = submit(...) → torch.npu.synchronize() → result(h)；
-  图模式：① warmup 图外首跑（内核 hcomm.Init 首执行不得在 capture 中）；② 捕获区间只调
+  图模式：① warmup 图外首跑（fatbin lazy load 已由外层 eager 首跑覆盖）；② 捕获区间只调
   submit；③ 回放后 synchronize → result 校验；④ 输出张量引用持有至最后回放。
 """
 
@@ -58,7 +58,8 @@ def _elem_size(dt):
 
 def _validate(resident_kv_cache, resident_rope_cache, resident_block_table, host_block_table,
               request_pool_indices, topk_token_positions, resident_slots, miss_mask, block_size,
-              num_requests, host_rmt_channel, host_rmt_kv_addr, host_rmt_rope_addr, block_dim=1):
+              num_requests, host_rmt_multi_channels, host_rmt_channel_idx, host_rmt_kv_addr,
+              host_rmt_rope_addr, block_dim=1):
     """全量校验（submit 与同步组合共用）；返回 launch 所需推导量。"""
     bs = int(block_size)
     nreq = int(num_requests)
@@ -92,8 +93,8 @@ def _validate(resident_kv_cache, resident_rope_cache, resident_block_table, host
             raise TypeError("%s: dtype must be int32, got %s" % (name, t.dtype))
         if not t.is_contiguous():
             raise ValueError("%s: must be contiguous" % name)
-    for t, name in ((host_rmt_channel, "host_rmt_channel"), (host_rmt_kv_addr, "host_rmt_kv_addr"),
-                    (host_rmt_rope_addr, "host_rmt_rope_addr")):
+    for t, name in ((host_rmt_multi_channels, "host_rmt_multi_channels"), (host_rmt_channel_idx, "host_rmt_channel_idx"),
+                    (host_rmt_kv_addr, "host_rmt_kv_addr"), (host_rmt_rope_addr, "host_rmt_rope_addr")):
         if t.dtype != torch.int64:
             raise TypeError("%s: dtype must be int64, got %s" % (name, t.dtype))
         if not t.is_contiguous():
@@ -107,17 +108,21 @@ def _validate(resident_kv_cache, resident_rope_cache, resident_block_table, host
         raise ValueError("num_requests=%d inconsistent: pool_indices=%s, resident_table=%s, topk rows=%d" % (
             nreq, tuple(request_pool_indices.shape), tuple(resident_block_table.shape),
             topk_token_positions.shape[0]))
-    # D2a 每核独立通道：addr 表长度 = host 块数（内核 hostBlkNum 锚），channel 表平铺 [host_blk_num × block_dim]
+    # D2d per-core handle：multi_channels 表长度 = block_dim（每核一条）；channel_idx/addr 表
+    # 长度 = host 块数。表入参可靠性（channel_idx ∈ [0, 段数)）由 export 侧构造保证。
     host_blk_num = host_rmt_kv_addr.shape[0]
     if host_rmt_rope_addr.shape[0] != host_blk_num:
         raise ValueError("host_rmt_kv/rope_addr tables length %d/%d inconsistent" % (
             host_blk_num, host_rmt_rope_addr.shape[0]))
-    if host_rmt_channel.shape[0] != host_blk_num * int(block_dim):
-        raise ValueError("host_rmt_channel length %d != host_blk_num %d x block_dim %d (re-export pool with "
-                         "n_core=block_dim)" % (host_rmt_channel.shape[0], host_blk_num, int(block_dim)))
+    if host_rmt_channel_idx.shape[0] != host_blk_num:
+        raise ValueError("host_rmt_channel_idx length %d != host_blk_num %d (re-export pool)" % (
+            host_rmt_channel_idx.shape[0], host_blk_num))
+    if host_rmt_multi_channels.shape[0] != int(block_dim):
+        raise ValueError("host_rmt_multi_channels length %d != block_dim %d (re-export pool with "
+                         "n_core=block_dim)" % (host_rmt_multi_channels.shape[0], int(block_dim)))
     tensors = (resident_kv_cache, resident_rope_cache, resident_block_table, host_block_table,
                request_pool_indices, topk_token_positions, resident_slots, miss_mask,
-               host_rmt_channel, host_rmt_kv_addr, host_rmt_rope_addr)
+               host_rmt_multi_channels, host_rmt_channel_idx, host_rmt_kv_addr, host_rmt_rope_addr)
     for t in tensors:
         if t.device != resident_kv_cache.device:
             raise ValueError("all tensors must be on %s, got %s" % (resident_kv_cache.device, t.device))
@@ -127,7 +132,8 @@ def _validate(resident_kv_cache, resident_rope_cache, resident_block_table, host
 def npu_dsa_gather_rmt_submit(resident_kv_cache, resident_rope_cache, resident_block_table,
                               host_block_table, request_pool_indices, topk_token_positions,
                               resident_slots, miss_mask, block_size, num_requests,
-                              host_rmt_channel, host_rmt_kv_addr, host_rmt_rope_addr, block_dim=1):
+                              host_rmt_multi_channels, host_rmt_channel_idx, host_rmt_kv_addr,
+                              host_rmt_rope_addr, block_dim=1):
     """纯提交层：launch 到当前流（capture 中即记录到 capture stream），返回等待句柄。
 
     NPUGraph 捕获区间内调用本函数（不调 wait）；回放后由调用方 synchronize，
@@ -136,14 +142,15 @@ def npu_dsa_gather_rmt_submit(resident_kv_cache, resident_rope_cache, resident_b
     bs, nreq, kv_dim, rope_dim, kv_elem, rope_elem, res_blk, host_blk = _validate(
         resident_kv_cache, resident_rope_cache, resident_block_table, host_block_table,
         request_pool_indices, topk_token_positions, resident_slots, miss_mask, block_size, num_requests,
-        host_rmt_channel, host_rmt_kv_addr, host_rmt_rope_addr, block_dim=int(block_dim))
+        host_rmt_multi_channels, host_rmt_channel_idx, host_rmt_kv_addr, host_rmt_rope_addr,
+        block_dim=int(block_dim))
     st = _acquire_status(resident_kv_cache.device, int(block_dim))
     stream = torch.npu.current_stream().npu_stream
     _kvops.dsa_gather_rmt(
         resident_kv_cache.data_ptr(), resident_rope_cache.data_ptr(), resident_block_table.data_ptr(),
         host_block_table.data_ptr(), request_pool_indices.data_ptr(), topk_token_positions.data_ptr(),
-        resident_slots.data_ptr(), miss_mask.data_ptr(), host_rmt_channel.data_ptr(),
-        host_rmt_kv_addr.data_ptr(), host_rmt_rope_addr.data_ptr(), st, nreq,
+        resident_slots.data_ptr(), miss_mask.data_ptr(), host_rmt_multi_channels.data_ptr(),
+        host_rmt_channel_idx.data_ptr(), host_rmt_kv_addr.data_ptr(), host_rmt_rope_addr.data_ptr(), st, nreq,
         topk_token_positions.shape[1], bs, kv_dim, rope_dim, kv_elem, rope_elem,
         host_block_table.shape[0], host_block_table.shape[1], resident_block_table.shape[1],
         host_blk, res_blk, stream, int(block_dim))

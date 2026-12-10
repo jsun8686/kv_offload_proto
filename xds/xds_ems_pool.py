@@ -61,8 +61,11 @@ class EmsPool:
         self.pool = None
         self.node_num = 0
         self.per_layer_seg_rows = 0
-        self.channels = []          # per segment: channels[s][0] (legacy single-channel view)
-        self.channel_matrix = []    # D2a: channel_matrix[s] = [handle × channel_count] (per-core channels)
+        # D2d per-core 多通道句柄：self.mc[g] = 核 g 的 multi_channel_handle（挂独立 endpoint，
+        # 独享 Jetty/SQ）；mc_table/seg_base_table 为 launch 用 int64 device 常驻表（建池固化）
+        self.mc = []
+        self.mc_table = None        # int64 [n_core]，内核 rmtMultiChannels 表
+        self.seg_base_table = None  # int64 [node_num]，内核段基址表（scatter 全段路由）
         self._status_base = 0
         self._status_count = 0
         self._status_cursor = 0
@@ -72,8 +75,9 @@ class EmsPool:
     # ── 生命周期 ────────────────────────────────────────────────────────────
     def create_pool(self, hbm_pool_base: int, hbm_pool_size: int, fatbin_path: str,
                     ems_size_bytes: Optional[int] = None, n_channels: int = 1) -> None:
-        """EMS 建池（master 打散）→ NPU 侧注册 HBM 池 → 逐段 LINK_EXCHANGE（声明 n_channels 条
-        per-core 通道，emsd 按需开通）→ AIV 通道 → kvops.init。"""
+        """EMS 建池（master 打散）→ NPU 侧每核 endpoint（同 EID）→ 注册 HBM 池 → 逐段
+        LINK_EXCHANGE（声明 n_channels 条通道，emsd 按需开通）→ 逐段导入远端内存 →
+        每核 asc::make_multi_channel_handle（一 handle 覆盖全部段）→ kvops.init。"""
         if _cli is None or _kvops is None:
             raise RuntimeError("kvops_ext / ems_client native ext not installed (NPU host only)")
         if n_channels < 1 or n_channels > 48:
@@ -87,14 +91,17 @@ class EmsPool:
         self.node_num = self.pool.node_num
         self.per_layer_seg_rows = (self.layer_rows + self.node_num - 1) // self.node_num
 
-        _cli.init(self.device_id, self.rootinfo_path, self.acl_lib, self.hcomm_lib)
+        # n_cores = 每核并发提交流数（blockDim 口径）：每核独立 endpoint（同 EID，独立 Jetty）
+        _cli.init(self.device_id, self.rootinfo_path, self.acl_lib, self.hcomm_lib, n_cores=n_channels)
         _cli.mem_reg(hbm_pool_base, hbm_pool_size, "kv_hbm")
         local_desc = _cli.local_desc()
         mem_desc = _cli.mem_desc()
 
-        self.channels = []
-        self.channel_matrix = []
+        self.mc = []
+        self.mc_table = None
+        self.seg_base_table = None
         try:
+            peer_descs, ports, tags = [], [], []
             for seg in self.pool.segments:
                 status = self._ems.link_exchange(seg, local_desc, mem_desc, channel_count=n_channels)
                 if status != 0:
@@ -109,24 +116,36 @@ class EmsPool:
                 if not seg.ep_desc:
                     raise RuntimeError("seg {} has no endpoint desc (emsd too old?): ctrl={}:{}".format(
                         seg.node_id, seg.ctrl_ip, seg.ctrl_port))
-                # D2a per-core channels (client 声明，emsd 按需开通): 官方批量姿势——一次 HcommChannelCreate
-                # 建 n_channels 条（server 监听 [base, base+n_channels)），逐条独立调用实测第 2 条必卡死。
-                seg_chs = _cli.link_channels(seg.ep_desc, seg.hcomm_listen_port, seg.channel_tag, n_channels, 60)
-                self.channel_matrix.append(seg_chs)
-                self.channels.append(seg_chs[0])
+                peer_descs.append(seg.ep_desc)
+                ports.append(seg.hcomm_listen_port)
+                tags.append(seg.channel_tag)
+
+            # 每核一次 make_multi_channel_handle：n_seg 条逻辑通道共享该核 Jetty（通道名
+            # tag_g 与 emsd 第 g 条通道同名配对，emsd 零改动；port 全用段监听 base）
+            self.mc = _cli.make_mc(peer_descs, ports, tags)
+
+            # launch 用常驻表（int64 device）：CPU 构造再 .to(dev)（避开 torch_npu 直接在
+            # NPU 上建 int64 张量的 internal-format 告警，对齐 export 路径既有纪律）
+            dev = torch.device("npu", self.device_id)
+            self.mc_table = torch.tensor([int(h) for h in self.mc], dtype=torch.int64).to(dev)
+            self.seg_base_table = torch.tensor([int(s.seg_base) for s in self.pool.segments],
+                                               dtype=torch.int64).to(dev)
 
             _kvops.init(self.device_id, fatbin_path)
-            self._status_count = 8 * self.node_num
+            # 槽池覆盖：gather 每核 1 槽 + 导出单 launch 每核 1 槽（8× 取整对齐既有口径）
+            self._status_count = 8 * max(self.node_num, n_channels)
             self._status_base = _kvops.alloc_status(self._status_count)
         except Exception:
-            # 失败回滚：销毁本次已建立的通道——否则进程退出阶段 libhcomm 带活通道清理会 Bus error
-            for h in [c for chs in self.channel_matrix for c in chs]:
+            # 失败回滚（样例15 逆序纪律）：mc 句柄（通道随句柄批量销毁）→ close（MemUnreg×
+            # nCore + EndpointDestroy×nCore）——否则进程退出阶段 libhcomm 带活通道清理会 Bus error
+            for fn, what in ((_cli.destroy_mc, "destroy_mc"), (_cli.close, "close")):
                 try:
-                    _cli.channel_destroy(h)
+                    fn()
                 except Exception as de:  # noqa: BLE001
-                    print("[pool] warn: rollback channel_destroy 0x%x failed: %s" % (int(h), de))
-            self.channels = []
-            self.channel_matrix = []
+                    print("[pool] warn: rollback {} failed: {}".format(what, de))
+            self.mc = []
+            self.mc_table = None
+            self.seg_base_table = None
             raise
 
     def next_status(self, slots: int = 1) -> int:
@@ -143,20 +162,21 @@ class EmsPool:
     def destroy(self) -> None:
         # 控制面尽力清理：任一阶段失败仅告警不抛出（联调实证：emsd 侧拆池异常时 raise 会
         # 掩盖已通过的 golden 结论并留僵尸状态）。全程阶段计时打印，与 emsd 日志对照定位。
+        # 顺序（样例15 逆序纪律）：destroy_mc（通道随句柄批量销毁）→ close（MemUnreg×nCore
+        # + EndpointDestroy×nCore，Jetty/SQ/CQ device 资源随 endpoint 真实释放）。
         t0 = time.time()
 
         def _elap():
             return time.time() - t0
 
         if _cli is not None:
-            all_handles = [h for seg_chs in self.channel_matrix for h in seg_chs] or self.channels
-            for h in all_handles:
+            if self.mc:
                 try:
-                    print("[pool] channel_destroy 0x%x begin (+%.1fs)" % (int(h), _elap()))
-                    _cli.channel_destroy(h)
-                    print("[pool] channel_destroy 0x%x done (+%.1fs)" % (int(h), _elap()))
+                    print("[pool] destroy_mc begin (+%.1fs)" % _elap())
+                    _cli.destroy_mc()
+                    print("[pool] destroy_mc done (+%.1fs)" % _elap())
                 except Exception as e:  # noqa: BLE001
-                    print("[pool] warn: channel_destroy 0x%x failed: %s" % (int(h), e))
+                    print("[pool] warn: destroy_mc failed: %s" % e)
             if self.pool is not None:
                 try:
                     print("[pool] cli close begin (+%.1fs)" % _elap())
@@ -164,6 +184,9 @@ class EmsPool:
                     print("[pool] cli close done (+%.1fs)" % _elap())
                 except Exception as e:  # noqa: BLE001
                     print("[pool] warn: cli close failed: %s" % e)
+        self.mc = []
+        self.mc_table = None
+        self.seg_base_table = None
         if _kvops is not None:
             try:
                 _kvops.close()
@@ -183,10 +206,10 @@ class EmsPool:
                               block_dim: int = 1) -> int:
         if self.pool is None:
             raise RuntimeError("pool not created")
-        # 单次 launch 行数上限：WriteNbi<false> 累积 WJE 后才 Commit，单通道队列深度有限——
-        # 全量一次 launch 在大流量档（604MB/4096+ 行）实证溢出（errCode=0x3ff=Commit ret 255，
-        # 2026-11-26 跨机大档）。分片串行：每片独立 launch（内核内 Commit+Drain 清队列）+
-        # wait 后发下一片（导出为一次性建池操作，串行等待非热路径）。
+        # 单次 launch 行数上限：write_nbi 累积 WQE 达 32 才 batch_commit，单核在途有界但
+        # 队列深度有限——全量一次 launch 在大流量档（604MB/4096+ 行）实证溢出（errCode=
+        # Commit ret 255，2026-11-26 跨机大档）。分片串行：每片独立 launch（内核内
+        # commit+drain 清队列）+ wait 后发下一片（导出为一次性建池操作，串行等待非热路径）。
         chunk = self._write_chunk_rows
         if row_cnt <= chunk:
             return self._batch_write_once(row_lo, row_cnt, src_layer0_base, src_layer_stride, stream, block_dim)
@@ -205,18 +228,17 @@ class EmsPool:
                           block_dim: int = 1) -> int:
         if stream == 0:  # 同 batch_read：对齐 torch_npu 当前流
             stream = torch.npu.current_stream().npu_stream
-        status = self.next_status(self.node_num * block_dim)
-        for s in range(self.node_num):
-            seg = self.pool.segments[s]
-            # 同 batch_read：每段独占槽区（dev3 nodeNum=2 导出实测段 1 槽全 0 超时）
-            seg_status = status + s * block_dim * 64
-            _kvops.export_seg_alllayer(self.channels[s], seg.seg_base, self.per_layer_seg_rows, self.row_bytes,
-                                       row_lo, row_cnt, self.layer_num, _ptr(src_layer0_base), src_layer_stride,
-                                       self.stripe_rows, self.node_num, s, seg_status, stream, block_dim)
+        # 单 launch 全段路由（D2d）：每核用自己的 multi_channel_handle（mc_table[core]），
+        # 行→段 KvcNodeOf 核内直算 + seg_base_table 段基址；槽区 = blockDim（每核独立 64B 槽）
+        status = self.next_status(block_dim)
+        _kvops.export_alllayer(self.mc_table.data_ptr(), self.seg_base_table.data_ptr(),
+                               self.per_layer_seg_rows, self.row_bytes, row_lo, row_cnt, self.layer_num,
+                               _ptr(src_layer0_base), src_layer_stride, self.stripe_rows, self.node_num,
+                               status, stream, block_dim)
         return status
 
-    # ── 完成等待：聚合 N 段状态槽 ────────────────────────────────────────────
-    # ==== V1.1/V2：full 池两区导出（每段 kv 大区 + rope 大区）并生成 full_rmt_* 三表 ====
+    # ── 完成等待：聚合各核状态槽（单 launch 全段路由后槽区 = blockDim） ──────────
+    # ==== V1.1/V2：full 池两区导出（每段 kv 大区 + rope 大区）并生成 full_rmt_* 表 ====
     # 段内布局：[kv 大区: per_node 块 × BS*kvDim fp16][rope 大区: per_node 块 × BS*ropeDim fp16]（满容量对齐，尾段留洞）
     # 行交错分布（kv_layout 语义，stripe_rows=1）：全局行 r → 段 r%n、段内行 r//n，
     # 段 s 的段内连续区 = 全局行 {t*n+s}。导出构造"全局交错源"（[段][段内行] 转置为 [段内行][段]），
@@ -225,7 +247,7 @@ class EmsPool:
     # perm[q] = 块 q 的全局槽位（None 恒等：段 q//per_node、槽 q%per_node）。
     def export_full_rmt_pool(self, full_kv, full_rope, block_size: int, kv_dim: int, rope_dim: int,
                              perm=None, stream: int = 0, n_core: int = 1):
-        if self.pool is None or not self.channels:
+        if self.pool is None or not self.mc:
             raise RuntimeError("pool not created")
         n = self.node_num
         f_blk = full_kv.shape[0]
@@ -279,49 +301,48 @@ class EmsPool:
         seg_stream[:, kv_rows_full:, :] = seg_rope.reshape(n, rope_rows_full, row_elems)
         # 全局交错源：[段][段内行] → 转置 [段内行][段] → 展平（全局行 x = t*n + s）
         gsrc = seg_stream.transpose(0, 1).reshape(n * seg_rows, row_elems).contiguous()
-        st = self.batch_write_alllayers(0, n * seg_rows, gsrc.data_ptr(), 0, stream=stream)
-        self.wait(st)
+        # 单 launch 全段路由 + 每核独立 handle 并行导出（block_dim = n_core）
+        st = self.batch_write_alllayers(0, n * seg_rows, gsrc.data_ptr(), 0, stream=stream, block_dim=n_core)
+        self.wait(st, block_dim=n_core)
 
-        # 三表：段内字节偏移（kv 区满容量偏移对齐 rope 区，与段内容构造一致）
-        # D2a 每核独立通道：rmt_channel 平铺为 [f_blk × n_core]（块 q 的核 c → chn_matrix[q][c]），
-        # kv/rope addr 表长度不变（地址与通道无关）；n_core=1 时与旧布局逐字节一致（向后兼容）。
+        # 表组（D2d）：rmt_multi_channels [n_core] 每核 multi_channel_handle（块级共用）+
+        # rmt_channel_idx [f_blk] 块→段号（get_handle_ref 的 channel_idx）；kv/rope addr 表
+        # 长度不变（地址与通道无关）。n_core=1 时表语义与单通道时代一致。
         blk_kv_bytes = block_size * kv_dim * 2
         blk_rope_bytes = block_size * rope_dim * 2
         rope_region_off = kv_rows_full * self.row_bytes
-        seg_base = torch.tensor([s.seg_base for s in self.pool.segments[:n]], dtype=torch.int64, device=dev)
-        if any(len(chs) < n_core for chs in self.channel_matrix[:n]):
-            raise ValueError("n_core={} exceeds linked channels (re-create pool with larger n_channels)".format(
+        seg_base = self.seg_base_table  # int64 [n] device（建池时固化）
+        if self.mc_table.shape[0] < n_core:
+            raise ValueError("n_core={} exceeds linked cores (re-create pool with larger n_channels)".format(
                 n_core))
-        chn_matrix = torch.tensor([[int(c) for c in chs[:n_core]] for chs in self.channel_matrix[:n]],
-                                  dtype=torch.int64, device=dev)  # [n, n_core]
         route = route.to(dev)
         slot = slot.to(dev)
-        rmt_channel = chn_matrix[route].reshape(f_blk * n_core)  # [q*n_core + c]
+        rmt_multi_channels = self.mc_table  # int64 [n_core]
+        rmt_channel_idx = route            # int64 [f_blk]，块 q → 段号（值域 [0, n) 由构造保证）
         rmt_kv_addr = seg_base[route] + slot * blk_kv_bytes
         rmt_rope_addr = seg_base[route] + rope_region_off + slot * blk_rope_bytes
-        return rmt_channel, rmt_kv_addr, rmt_rope_addr
+        return rmt_multi_channels, rmt_channel_idx, rmt_kv_addr, rmt_rope_addr
 
     def wait(self, status: int, timeout_us: int = 60_000_000, block_dim: int = 1) -> None:
         if _kvops is None:
             raise RuntimeError("kvops ext missing")
-        for s in range(self.node_num):
-            for b in range(block_dim):
-                slot = status + (s * block_dim + b) * 64
-                rc = _kvops.poll_status(slot, timeout_us)
-                if rc != 0:
-                    # 负哨兵为 poll 自身失败（与内核 errCode 分开报，避免误读为内核错误）
-                    if rc == -0x1000:
-                        raise RuntimeError(
-                            "kv op poll memcpy failed on node {} block {}".format(s, b))
-                    if rc == -0x2000:
-                        # 超时兜底诊断：读回整个 64B 槽定位内核卡在哪一步。
-                        # word0 = 阶段码（0=未初始化 / 0xE2=INIT_OK / 0xE3=QUEUE_OK /
-                        # 0xE4=COMMIT_OK）或终态字；(word0>>32)==1 即其实已完成、
-                        # 是轮询侧没看到；word1 = gather 的搬运行数诊断。
-                        words = [_kvops.peek_status(slot + i * 8) for i in range(4)]
-                        raise RuntimeError(
-                            "kv op poll timeout on node {} block {} (kernel doneSeq not set in {:.0f}s, "
-                            "slot=[0x{:016x} 0x{:016x} 0x{:016x} 0x{:016x}])".format(
-                                s, b, timeout_us / 1e6, words[0], words[1], words[2], words[3]))
-                    raise RuntimeError("kv op failed on node {} block {}: errCode=0x{:x}".format(
-                        s, b, rc & 0xFFFFFFFF))
+        for b in range(block_dim):
+            slot = status + b * 64
+            rc = _kvops.poll_status(slot, timeout_us)
+            if rc != 0:
+                # 负哨兵为 poll 自身失败（与内核 errCode 分开报，避免误读为内核错误）
+                if rc == -0x1000:
+                    raise RuntimeError(
+                        "kv op poll memcpy failed on block {}".format(b))
+                if rc == -0x2000:
+                    # 超时兜底诊断：读回整个 64B 槽定位内核卡在哪一步。
+                    # word0 = 阶段码（0=未初始化 / 0xE2=INIT_OK / 0xE3=QUEUE_OK /
+                    # 0xE4=COMMIT_OK）或终态字；(word0>>32)==1 即其实已完成、
+                    # 是轮询侧没看到；word1 = 搬运行数诊断。
+                    words = [_kvops.peek_status(slot + i * 8) for i in range(4)]
+                    raise RuntimeError(
+                        "kv op poll timeout on block {} (kernel doneSeq not set in {:.0f}s, "
+                        "slot=[0x{:016x} 0x{:016x} 0x{:016x} 0x{:016x}])".format(
+                            b, timeout_us / 1e6, words[0], words[1], words[2], words[3]))
+                raise RuntimeError("kv op failed on block {}: errCode=0x{:x}".format(
+                    b, rc & 0xFFFFFFFF))

@@ -2,7 +2,19 @@
  * Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
  * KV offload prototype is licensed under Mulan PSL v2.
  * 框架侧（NPU 卡上进程）HCOMM 建链 pybind 扩展：dlsym libascendcl + libhcomm。
- * Endpoint(DEVICE, UB_CTP, EID) + MemReg(HBM KV 池) + Export/Import + Channel(AIV, client)。
+ *
+ * D2d per-core endpoint 改造（对齐样例15 v5）：
+ *   - 每核一个独立 Endpoint（同一 EID、同一份 desc 重复创建）——JettyContext 按 endpoint
+ *     对象私有（urma_endpoint.cc GetCommQueueContext 按实例 call_once），同 endpoint 内所有
+ *     channel 共享唯一 Jetty/SQ；核间并发提交要物理隔离就必须每核独立 endpoint。
+ *     ctxHandle/硬件 MR 按 (devPhyId,protocol,loc,EID) 进程级去重复用，驱动资源不随核数翻倍。
+ *   - 每核经 asc::make_multi_channel_handle(endpoint[g], descs[nSeg], &mc[g]) 建一个多通道
+ *     句柄：逻辑通道 = 远端段（IS_SHARED_QUEUE=1 共享该核唯一 Jetty），内部批量建链
+ *     （HcommChannelCreateWithConfig，官方批量姿势）+ 就绪轮询（120s 上限）+ 设备侧实体构建。
+ *   - 通道名 tag_g 与 emsd 侧第 g 条通道（tag_i 同规则）逐字节一致——emsd 零改动，
+ *     配对键/port=base 语义与旧版完全相同，仅 client 侧分组方式变化。
+ *   - 销毁逆序（样例15 纪律）：destroy_multi_channel_handle×nCore → MemUnreg×nCore →
+ *     EndpointDestroy×nCore。SQ/CQ/JFC 归属 JettyContext，endpoint 销毁真实释放 device 资源。
  */
 
 #include <pybind11/pybind11.h>
@@ -21,12 +33,15 @@
 #include <vector>
 
 #include "common/ems_eid.h"
-#include "common/hcomm/hcomm_res.h"
+#include "asccomm/asccomm_host.h"  // 自带 hcomm/hcomm_res.h 全链 + asc::make_multi_channel_handle
 
 namespace py = pybind11;
 
 namespace {
-// 握手阶段计时：定位建链 35s 花在 ChannelCreate 调用内部还是返回后的状态轮询期
+
+constexpr uint32_t CLI_MAX_CORES = 48;  // 对齐 KV_MAX_SEG_CHANNELS / 样例15 MAX_CORES
+
+// 阶段计时：定位建链耗时在 Create 内部还是状态轮询期
 const char *TsNow()
 {
     static thread_local char buf[32];
@@ -39,28 +54,6 @@ const char *TsNow()
     return buf;
 }
 
-// HcommChannelGetStatus 出参状态名（9.2.1 契约：≥2 均为建链失败，新增状态只许尾部追加；
-// 4=本端资源不足 / 5=对端资源不足为 v9.2.x 新增终态，判敛必须按 >= 2 而非枚举穷举）
-const char *ChannelStatusName(int32_t s)
-{
-    switch (s) {
-        case 0:
-            return "READY";
-        case 1:
-            return "CONNECTING";
-        case 2:
-            return "FAILED";
-        case 3:
-            return "TIMEOUT";
-        case 4:
-            return "RES_LOC_UNAVAIL";
-        case 5:
-            return "RES_RMT_UNAVAIL";
-        default:
-            return "UNKNOWN";
-    }
-}
-
 struct DynApi {
     int32_t (*aclrtSetDevice)(int32_t);
     int32_t (*aclrtGetPhyDevIdByLogicDevId)(int32_t, int32_t *);
@@ -71,19 +64,20 @@ struct DynApi {
     HcommResult (*HcommMemUnreg)(EndpointHandle, HcommMemHandle);
     HcommResult (*HcommMemExport)(EndpointHandle, HcommMemHandle, void **, uint32_t *);
     HcommResult (*HcommMemImport)(EndpointHandle, const void *, uint32_t, CommMem *);
-    HcommResult (*HcommMemUnimport)(EndpointHandle, const void *, uint32_t);
-    HcommResult (*HcommChannelCreate)(EndpointHandle, CommEngine, HcommChannelDesc *, uint32_t, ChannelHandle *);
-    HcommResult (*HcommChannelGetStatus)(const ChannelHandle *, uint32_t, int32_t *);
-    HcommResult (*HcommChannelDestroy)(const ChannelHandle *, uint32_t);
 };
 
 DynApi g_api{};
 void *g_aclLib = nullptr;
 void *g_hcommLib = nullptr;
-EndpointHandle g_endpoint = nullptr;
 EndpointDesc g_localDesc{};
-HcommMemHandle g_memHandle = nullptr;
-void *g_memDesc = nullptr;
+// per-core 资源（g = 核号 = 通道并发提交者编号）
+EndpointHandle g_endpoints[CLI_MAX_CORES]{};      // 每核一个独立 endpoint（同 EID）
+uint32_t g_endpointNum = 0;
+HcommMemHandle g_memHandles[CLI_MAX_CORES]{};     // 各 endpoint 上本端 HBM 池的注册句柄
+uint32_t g_memNum = 0;
+asc::multi_channel_handle g_mc[CLI_MAX_CORES]{};  // 每核一个多通道句柄（挂 endpoint[g]）
+uint32_t g_mcNum = 0;
+void *g_memDesc = nullptr;   // g=0 的导出 desc（跨 g 一致性由 mem_reg 内部校验背书）
 uint32_t g_memDescLen = 0;
 bool g_inited = false;
 
@@ -96,16 +90,23 @@ T Sym(void *h, const char *name)
     }
     return fn;
 }
+
 }  // namespace
 
 // 初始化（EID 全自动，对齐 PoC/emsd 链路）：
 //   SetDevice(deviceId) → aclrtGetPhyDevIdByLogicDevId 取 phyId
 //   → rootinfo 按 device_id==phyId 匹配 EID（16B/32hex）
-//   → EndpointCreate(DEVICE, UB_CTP, COMM_ADDR_TYPE_EID)
-void cli_init(int deviceId, const std::string &rootinfoPath, const std::string &aclLib, const std::string &hcommLib)
+//   → EndpointDesc(DEVICE, UB_CTP, COMM_ADDR_TYPE_EID)
+//   → 每核 HcommEndpointCreate(同 desc) ×nCores（hcomm 无 EID 判重，ctxHandle/MR 进程级去重）
+void cli_init(int deviceId, const std::string &rootinfoPath, const std::string &aclLib,
+              const std::string &hcommLib, uint32_t nCores)
 {
     if (g_inited) {
         throw std::runtime_error("cli already inited");
+    }
+    if (nCores == 0 || nCores > CLI_MAX_CORES) {
+        throw std::runtime_error("n_cores must be in [1," + std::to_string(CLI_MAX_CORES) + "], got " +
+                                 std::to_string(nCores));
     }
     g_aclLib = dlopen(aclLib.c_str(), RTLD_NOW | RTLD_GLOBAL);
     if (g_aclLib == nullptr) {
@@ -129,10 +130,6 @@ void cli_init(int deviceId, const std::string &rootinfoPath, const std::string &
     g_api.HcommMemUnreg = Sym<decltype(g_api.HcommMemUnreg)>(g_hcommLib, "HcommMemUnreg");
     g_api.HcommMemExport = Sym<decltype(g_api.HcommMemExport)>(g_hcommLib, "HcommMemExport");
     g_api.HcommMemImport = Sym<decltype(g_api.HcommMemImport)>(g_hcommLib, "HcommMemImport");
-    g_api.HcommMemUnimport = Sym<decltype(g_api.HcommMemUnimport)>(g_hcommLib, "HcommMemUnimport");
-    g_api.HcommChannelCreate = Sym<decltype(g_api.HcommChannelCreate)>(g_hcommLib, "HcommChannelCreate");
-    g_api.HcommChannelGetStatus = Sym<decltype(g_api.HcommChannelGetStatus)>(g_hcommLib, "HcommChannelGetStatus");
-    g_api.HcommChannelDestroy = Sym<decltype(g_api.HcommChannelDestroy)>(g_hcommLib, "HcommChannelDestroy");
 
     if (g_api.aclrtSetDevice(deviceId) != 0) {
         throw std::runtime_error("aclrtSetDevice failed, deviceId=" + std::to_string(deviceId));
@@ -177,11 +174,21 @@ void cli_init(int deviceId, const std::string &rootinfoPath, const std::string &
         g_localDesc.loc.device.superPodIdx = superPodIdx;
         printf("[cli] topology: phyId=%d sdid=%u serverIdx=%u superPodIdx=%u\n", phyId, sdid, serverIdx, superPodIdx);
     }
-    HcommResult ret = g_api.HcommEndpointCreate(&g_localDesc, &g_endpoint);
-    if (ret != 0 || g_endpoint == nullptr) {
-        throw std::runtime_error("HcommEndpointCreate ret=" + std::to_string(ret) + " eid=" +
-                                 EmsEidToString(eid));
+    // 每核一个独立 endpoint（同一份 desc 重复创建；样例15 create_per_core_endpoints 同款）
+    for (uint32_t g = 0; g < nCores; ++g) {
+        HcommResult ret = g_api.HcommEndpointCreate(&g_localDesc, &g_endpoints[g]);
+        if (ret != 0 || g_endpoints[g] == nullptr) {
+            for (uint32_t j = 0; j < g; ++j) {  // 失败回滚：逆序销毁已建 endpoint
+                (void)g_api.HcommEndpointDestroy(g_endpoints[j]);
+                g_endpoints[j] = nullptr;
+            }
+            g_endpointNum = 0;
+            throw std::runtime_error("HcommEndpointCreate(core " + std::to_string(g) + ") ret=" +
+                                     std::to_string(ret) + " eid=" + EmsEidToString(eid));
+        }
+        g_endpointNum = g + 1;
     }
+    printf("[cli] per-core endpoints ok (same EID, independent Jetty per endpoint), endpoints=%u\n", nCores);
     g_inited = true;
 }
 
@@ -190,23 +197,37 @@ py::bytes cli_local_desc()
     return py::bytes(reinterpret_cast<const char *>(&g_localDesc), sizeof(EndpointDesc));
 }
 
-// 注册框架侧 HBM KV 池（exchangeAllMems 用）：addr 为 device 指针（tensor.data_ptr()）
+// 注册框架侧 HBM KV 池（exchangeAllMems 用）：addr 为 device 指针（tensor.data_ptr()）。
+// 每核 endpoint 各自注册同一块 buffer（进程级 MR 去重复用）；desc 取 g=0，
+// 跨 g 导出长度一致性校验（内容同源，正常恒等——不等即底层假设被打破，显式报错）。
 void cli_mem_reg(uint64_t addr, uint64_t size, const std::string &tag)
 {
-    if (!g_inited || g_memHandle != nullptr) {
+    if (!g_inited || g_memNum != 0) {
         throw std::runtime_error("state error: not inited or already registered");
     }
     CommMem mem{};
     mem.type = COMM_MEM_TYPE_DEVICE;
     mem.addr = reinterpret_cast<void *>(addr);
     mem.size = size;
-    HcommResult ret = g_api.HcommMemReg(g_endpoint, tag.c_str(), &mem, &g_memHandle);
-    if (ret != 0 || g_memHandle == nullptr) {
-        throw std::runtime_error("MemReg ret=" + std::to_string(ret));
-    }
-    ret = g_api.HcommMemExport(g_endpoint, g_memHandle, &g_memDesc, &g_memDescLen);
-    if (ret != 0 || g_memDesc == nullptr) {
-        throw std::runtime_error("MemExport ret=" + std::to_string(ret));
+    for (uint32_t g = 0; g < g_endpointNum; ++g) {
+        HcommResult ret = g_api.HcommMemReg(g_endpoints[g], tag.c_str(), &mem, &g_memHandles[g]);
+        if (ret != 0 || g_memHandles[g] == nullptr) {
+            throw std::runtime_error("MemReg(core " + std::to_string(g) + ") ret=" + std::to_string(ret));
+        }
+        g_memNum = g + 1;
+        void *desc = nullptr;
+        uint32_t descLen = 0;
+        ret = g_api.HcommMemExport(g_endpoints[g], g_memHandles[g], &desc, &descLen);
+        if (ret != 0 || desc == nullptr || descLen == 0) {
+            throw std::runtime_error("MemExport(core " + std::to_string(g) + ") ret=" + std::to_string(ret));
+        }
+        if (g == 0) {
+            g_memDesc = desc;
+            g_memDescLen = descLen;
+        } else if (descLen != g_memDescLen) {
+            throw std::runtime_error("mem desc len differs across cores: g0=" + std::to_string(g_memDescLen) +
+                                     " g" + std::to_string(g) + "=" + std::to_string(descLen));
+        }
     }
 }
 
@@ -218,219 +239,155 @@ py::bytes cli_mem_desc()
     return py::bytes(static_cast<const char *>(g_memDesc), g_memDescLen);
 }
 
+// 导入远端（emsd 段）内存：每核 endpoint 各自导入（核 g 的通道集挂 endpoint[g]，其远端
+// MR registry 需有该段）；跨 g 解析地址一致性校验后返回 g=0 的结果（对齐样例15 防御）。
 py::tuple cli_mem_import(const std::string &memDesc)
 {
-    CommMem remote{};
-    HcommResult ret = g_api.HcommMemImport(g_endpoint, memDesc.data(), static_cast<uint32_t>(memDesc.size()), &remote);
-    if (ret != 0) {
-        throw std::runtime_error("MemImport ret=" + std::to_string(ret));
+    if (!g_inited) {
+        throw std::runtime_error("not inited");
     }
-    return py::make_tuple(reinterpret_cast<uint64_t>(remote.addr), static_cast<uint64_t>(remote.size),
-                          static_cast<int>(remote.type));
+    uint64_t addr0 = 0;
+    uint64_t size0 = 0;
+    int type0 = 0;
+    for (uint32_t g = 0; g < g_endpointNum; ++g) {
+        CommMem remote{};
+        HcommResult ret = g_api.HcommMemImport(g_endpoints[g], memDesc.data(),
+                                                static_cast<uint32_t>(memDesc.size()), &remote);
+        if (ret != 0) {
+            throw std::runtime_error("MemImport(core " + std::to_string(g) + ") ret=" + std::to_string(ret));
+        }
+        const uint64_t addr = reinterpret_cast<uint64_t>(remote.addr);
+        if (g == 0) {
+            addr0 = addr;
+            size0 = remote.size;
+            type0 = static_cast<int>(remote.type);
+        } else if (addr != addr0) {
+            throw std::runtime_error("remote addr differs across cores: g0=0x" + std::to_string(addr0) +
+                                     " g" + std::to_string(g) + "=0x" + std::to_string(addr));
+        }
+    }
+    return py::make_tuple(addr0, size0, type0);
 }
 
-// client 通道：与某资源节点 server 建立 AIV 通道，返回 ChannelHandle（u64，内核入参）
-py::tuple cli_link_channel(const std::string &peerDescBytes, uint16_t hcommPort, const std::string &channelTag,
-                           uint32_t readyTimeoutSec)
+// 每核建一个多通道句柄（D2d 核心）：核 g 的句柄建在 endpoint[g] 上——nSeg 条逻辑通道
+// （远端段，IS_SHARED_QUEUE=1 共享该核唯一 Jetty/SQ），一次 make_multi_channel_handle
+// 内部批量建链（HcommChannelCreateWithConfig）+ 就绪轮询（impl 固定 120s 上限，
+// 失败终态 >=2 即时报错）+ 设备侧 multi_channel_entity 构建。
+// 通道名 = tag[s] + "_" + g：与 emsd 侧第 g 条通道（tag_i 同规则）逐字节一致，emsd 零改动；
+// port 全部用段监听 base（listen 是 endpoint 级，配对维度是 channelName）。
+// 返回 [nCores] 个 multi_channel_handle（u64 设备地址，内核 rmt_multi_channels 表元素）。
+std::vector<uint64_t> cli_make_mc(const std::vector<std::string> &peerDescs,
+                                  const std::vector<uint16_t> &ports, const std::vector<std::string> &tags)
 {
     if (!g_inited) {
         throw std::runtime_error("not inited");
     }
-    if (peerDescBytes.size() != sizeof(EndpointDesc)) {
-        throw std::runtime_error("peer desc size mismatch");
+    const uint32_t nSeg = static_cast<uint32_t>(peerDescs.size());
+    if (ports.size() != nSeg || tags.size() != nSeg) {
+        throw std::runtime_error("peer_descs/ports/tags size mismatch: " + std::to_string(peerDescs.size()) +
+                                 "/" + std::to_string(ports.size()) + "/" + std::to_string(tags.size()));
     }
-    HcommChannelDesc chDesc;
-    if (HcommChannelDescInit(&chDesc, 1) != 0) {
-        throw std::runtime_error("HcommChannelDescInit failed");
+    if (nSeg == 0) {
+        throw std::runtime_error("no segments to link");
     }
-    chDesc.remoteEndpoint = *reinterpret_cast<const EndpointDesc *>(peerDescBytes.data());
-    chDesc.notifyNum = 1;
-    chDesc.exchangeAllMems = true;
-    chDesc.role = HCOMM_SOCKET_ROLE_CLIENT;
-    chDesc.port = hcommPort;  // 对端（资源节点）监听端口
-    chDesc.qos = 0;
-    chDesc.channelName = const_cast<char *>(channelTag.c_str());
-    ChannelHandle channel = 0;
-    printf("[cli] %s ChannelCreate(client) enter, port=%u\n", TsNow(), hcommPort);
-    HcommResult ret = g_api.HcommChannelCreate(g_endpoint, COMM_ENGINE_AIV, &chDesc, 1, &channel);
-    printf("[cli] %s ChannelCreate(client) ret=%d, port=%u\n", TsNow(), ret, hcommPort);
-    if (ret != 0 || channel == 0) {
-        throw std::runtime_error("ChannelCreate(client) ret=" + std::to_string(ret) + " port=" +
-                                 std::to_string(hcommPort));
+    if (g_mcNum != 0) {
+        throw std::runtime_error("mc already created (destroy_mc first)");
     }
-    // 状态语义（9.2.1 对外契约）：0=READY / 1=CONNECTING，>=2 均为建链失败终态：
-    // 2=FAILED / 3=TIMEOUT / 4=RES_LOC_UNAVAIL(本端资源不足) / 5=RES_RMT_UNAVAIL(对端资源不足，v9.2.x 新增)。
-    // 只认 0 会把失败终态吞成"等满超时"，握手失败的真实原因不可见——必须按 >=2 区分并报出。
-    // 联调插桩：状态翻转即打时间戳（区分耗时在 Create 内部还是轮询期；轮询间隔 100ms）
-    int32_t lastStatus = -99;
-    for (uint32_t waited = 0; waited < readyTimeoutSec * 10U; waited++) {
-        int32_t status = -1;
-        ret = g_api.HcommChannelGetStatus(&channel, 1, &status);
-        if (ret != 0) {
-            (void)g_api.HcommChannelDestroy(&channel, 1);
-            throw std::runtime_error("ChannelGetStatus ret=" + std::to_string(ret));
+    for (uint32_t s = 0; s < nSeg; ++s) {
+        if (peerDescs[s].size() != sizeof(EndpointDesc)) {
+            throw std::runtime_error("peer desc size mismatch on seg " + std::to_string(s));
         }
-        if (status != lastStatus) {
-            printf("[cli] %s status %d -> %d, port=%u waited=%u.%us\n", TsNow(), lastStatus, status, hcommPort,
-                   waited / 10U, (waited % 10U) * 100U);
-            lastStatus = status;
-        }
-        if (status == 0) {  // READY
-            printf("[cli] channel READY, port=%u channel=0x%llx\n", hcommPort, (unsigned long long)channel);
-            return py::make_tuple(static_cast<uint64_t>(channel), status);
-        }
-        if (status >= 2) {  // 失败终态（FAILED/TIMEOUT/资源不足），立即报错带状态值
-            (void)g_api.HcommChannelDestroy(&channel, 1);
-            throw std::runtime_error(std::string("channel handshake ") + ChannelStatusName(status) +
-                                     " (status=" + std::to_string(status) + "), port=" + std::to_string(hcommPort));
-        }
-        usleep(100 * 1000);
     }
-    (void)g_api.HcommChannelDestroy(&channel, 1);
-    throw std::runtime_error("channel not ready in " + std::to_string(readyTimeoutSec) + "s, port=" +
-                             std::to_string(hcommPort));
+    std::vector<uint64_t> handles(g_endpointNum, 0);
+    for (uint32_t g = 0; g < g_endpointNum; ++g) {
+        std::vector<HcommChannelDesc> descs(nSeg);
+        std::vector<std::string> chNames(nSeg);  // 持有所有权防悬垂
+        if (HcommChannelDescInit(descs.data(), nSeg) != 0) {  // 连续初始化 nSeg 个 desc（官方批量语义）
+            throw std::runtime_error("HcommChannelDescInit failed");
+        }
+        for (uint32_t s = 0; s < nSeg; ++s) {
+            descs[s].remoteEndpoint = *reinterpret_cast<const EndpointDesc *>(peerDescs[s].data());
+            descs[s].notifyNum = 1;
+            descs[s].exchangeAllMems = true;  // 每段单内存，建链时全量交换
+            descs[s].role = HCOMM_SOCKET_ROLE_CLIENT;
+            descs[s].port = ports[s];  // 全部用 base：listen 是 endpoint 级，非通道级
+            descs[s].qos = 0;
+            chNames[s] = tags[s] + "_" + std::to_string(g);  // tag 唯一化（配对键），与 emsd tag_i 同规则
+            descs[s].channelName = const_cast<char *>(chNames[s].c_str());
+        }
+        printf("[cli] %s make_multi_channel_handle(core %u) enter, segs=%u\n", TsNow(), g, nSeg);
+        HcommResult ret = asc::make_multi_channel_handle(g_endpoints[g], descs.data(), nSeg, &g_mc[g]);
+        printf("[cli] %s make_multi_channel_handle(core %u) ret=%d\n", TsNow(), g, ret);
+        if (ret != 0 || g_mc[g] == 0) {
+            for (uint32_t j = 0; j < g; ++j) {  // 失败回滚：销毁已建句柄（通道随句柄批量销毁）
+                (void)asc::destroy_multi_channel_handle(g_mc[j]);
+                g_mc[j] = 0;
+            }
+            g_mcNum = 0;
+            throw std::runtime_error("make_multi_channel_handle(core " + std::to_string(g) + ") ret=" +
+                                     std::to_string(ret) + " (check peer emsd state / readiness log)");
+        }
+        g_mcNum = g + 1;
+        handles[g] = g_mc[g];
+    }
+    printf("[cli] make_mc ok (per-core handles, shared Jetty per core), cores=%u segs=%u\n", g_endpointNum, nSeg);
+    return handles;
 }
 
-// D2a 批量 client 通道（官方姿势）：一次 HcommChannelCreate 传 descs[count]。
-// 配对规则（源码实证）：listen 是 endpoint 级单端口，所有通道 port 全部用 base；
-// 多通道区分维度是 channelName——每通道 tag 唯一化（tag_i，与 emsd 同规则）作 hccp 配对键。
-// 逐条独立调用 N 次 (num=1) 时第 2 条在 SocketMgr::GetSocket 撞等自旋 110s 超时，批量是官方姿势。
-std::vector<uint64_t> cli_link_channels(const std::string &peerDescBytes, uint16_t hcommPort,
-                                        const std::string &channelTag, uint32_t count, uint32_t readyTimeoutSec)
+// 销毁全部多通道句柄（通道随句柄批量销毁）。须先于 close（endpoint 销毁）调用。
+void cli_destroy_mc()
 {
     if (!g_inited) {
-        throw std::runtime_error("not inited");
+        return;
     }
-    if (peerDescBytes.size() != sizeof(EndpointDesc)) {
-        throw std::runtime_error("peer desc size mismatch");
+    for (uint32_t g = 0; g < g_mcNum; ++g) {
+        printf("[cli] %s destroy_multi_channel_handle(core %u) begin, mc=0x%llx\n", TsNow(), g,
+               (unsigned long long)g_mc[g]);
+        HcommResult ret = asc::destroy_multi_channel_handle(g_mc[g]);
+        printf("[cli] %s destroy_multi_channel_handle(core %u) ret=%d\n", TsNow(), g, ret);
+        g_mc[g] = 0;
     }
-    if (count == 0 || count > 48) {
-        throw std::runtime_error("channel count must be in [1,48], got " + std::to_string(count));
-    }
-    std::vector<HcommChannelDesc> descs(count);
-    std::vector<std::string> chNames(static_cast<size_t>(count));  // 持有所有权防悬垂
-    if (HcommChannelDescInit(descs.data(), count) != 0) {  // 连续初始化 count 个 desc（官方批量语义）
-        throw std::runtime_error("HcommChannelDescInit failed");
-    }
-    for (uint32_t i = 0; i < count; ++i) {
-        descs[i].remoteEndpoint = *reinterpret_cast<const EndpointDesc *>(peerDescBytes.data());
-        descs[i].notifyNum = 1;
-        descs[i].exchangeAllMems = true;
-        descs[i].role = HCOMM_SOCKET_ROLE_CLIENT;
-        descs[i].port = hcommPort;  // 全部用 base：listen 是 endpoint 级，非通道级
-        descs[i].qos = 0;
-        chNames[i] = channelTag + "_" + std::to_string(i);  // tag 唯一化（配对键），与 emsd 同规则
-        descs[i].channelName = const_cast<char *>(chNames[i].c_str());
-    }
-    std::vector<ChannelHandle> channels(count, 0);
-    printf("[cli] %s ChannelCreate(client,batch) enter, portBase=%u count=%u\n", TsNow(), hcommPort, count);
-    HcommResult ret = g_api.HcommChannelCreate(g_endpoint, COMM_ENGINE_AIV, descs.data(), count, channels.data());
-    printf("[cli] %s ChannelCreate(client,batch) ret=%d, portBase=%u count=%u\n", TsNow(), ret, hcommPort, count);
-    if (ret != 0) {
-        for (uint32_t i = 0; i < count; ++i) {
-            if (channels[i] != 0) {
-                (void)g_api.HcommChannelDestroy(&channels[i], 1);
-            }
-        }
-        throw std::runtime_error("ChannelCreate(client,batch) ret=" + std::to_string(ret) + " portBase=" +
-                                 std::to_string(hcommPort));
-    }
-    // GetStatus 是建链状态机的推进器（官方 API 文档）：数组轮询直至全部 READY
-    std::vector<int32_t> statuses(count, -1);
-    std::vector<int32_t> lastStatuses(count, -99);
-    for (uint32_t waited = 0; waited < readyTimeoutSec * 10U; waited++) {
-        ret = g_api.HcommChannelGetStatus(channels.data(), count, statuses.data());
-        if (ret != 0) {
-            for (uint32_t i = 0; i < count; ++i) {
-                (void)g_api.HcommChannelDestroy(&channels[i], 1);
-            }
-            throw std::runtime_error("ChannelGetStatus(batch) ret=" + std::to_string(ret));
-        }
-        bool allReady = true;
-        bool anyTerminal = false;
-        bool anyFlip = false;
-        int32_t terminalIdx = -1;
-        int32_t terminalStatus = -1;
-        for (uint32_t i = 0; i < count; ++i) {
-            if (statuses[i] != lastStatuses[i]) {
-                anyFlip = true;
-                lastStatuses[i] = statuses[i];
-            }
-            if (statuses[i] != 0) {
-                allReady = false;
-            }
-            if (statuses[i] >= 2) {  // 失败终态：FAILED/TIMEOUT/RES_LOC/RES_RMT（9.2.1 契约 >=2 即失败）
-                anyTerminal = true;
-                terminalIdx = static_cast<int32_t>(i);
-                terminalStatus = statuses[i];
-            }
-        }
-        if (anyFlip) {
-            printf("[cli] %s status(batch) portBase=%u waited=%u.%us:", TsNow(), hcommPort, waited / 10U,
-                   (waited % 10U) * 100U);
-            for (uint32_t i = 0; i < count; ++i) {
-                printf(" [%u]=%d", i, statuses[i]);
-            }
-            printf("\n");
-        }
-        if (allReady) {
-            printf("[cli] channels READY(batch), portBase=%u count=%u\n", hcommPort, count);
-            std::vector<uint64_t> handles;
-            handles.reserve(count);
-            for (uint32_t i = 0; i < count; ++i) {
-                handles.push_back(static_cast<uint64_t>(channels[i]));
-            }
-            return handles;
-        }
-        if (anyTerminal) {  // 任一失败终态（>=2）：销毁整批并报出
-            for (uint32_t i = 0; i < count; ++i) {
-                (void)g_api.HcommChannelDestroy(&channels[i], 1);
-            }
-            throw std::runtime_error("channel[" + std::to_string(terminalIdx) + "] handshake " +
-                                     ChannelStatusName(terminalStatus) + " (status=" +
-                                     std::to_string(terminalStatus) + "), portBase=" + std::to_string(hcommPort));
-        }
-        usleep(100 * 1000);
-    }
-    for (uint32_t i = 0; i < count; ++i) {
-        (void)g_api.HcommChannelDestroy(&channels[i], 1);
-    }
-    throw std::runtime_error("channels(batch) not ready in " + std::to_string(readyTimeoutSec) + "s, portBase=" +
-                             std::to_string(hcommPort));
+    g_mcNum = 0;
 }
 
-void cli_channel_destroy(uint64_t channel)
-{
-    ChannelHandle h = static_cast<ChannelHandle>(channel);
-    (void)g_api.HcommChannelDestroy(&h, 1);
-}
-
+// 关闭：样例15 逆序纪律——mc 句柄 → MemUnreg → EndpointDestroy（防御性先清残留 mc）。
 void cli_close()
 {
-    if (g_memHandle != nullptr) {
-        (void)g_api.HcommMemUnreg(g_endpoint, g_memHandle);
-        g_memHandle = nullptr;
+    if (!g_inited) {
+        return;
     }
-    if (g_endpoint != nullptr) {
-        (void)g_api.HcommEndpointDestroy(g_endpoint);
-        g_endpoint = nullptr;
+    if (g_mcNum != 0) {  // 防御：mc 未显式销毁（销毁 endpoint 前须销毁其上共享 Jetty 的通道）
+        cli_destroy_mc();
     }
+    for (uint32_t g = 0; g < g_memNum; ++g) {
+        if (g_memHandles[g] != nullptr && g_endpoints[g] != nullptr) {
+            (void)g_api.HcommMemUnreg(g_endpoints[g], g_memHandles[g]);
+        }
+        g_memHandles[g] = nullptr;
+    }
+    g_memNum = 0;
+    g_memDesc = nullptr;
+    g_memDescLen = 0;
+    for (uint32_t g = 0; g < g_endpointNum; ++g) {
+        if (g_endpoints[g] != nullptr) {
+            (void)g_api.HcommEndpointDestroy(g_endpoints[g]);
+            g_endpoints[g] = nullptr;
+        }
+    }
+    g_endpointNum = 0;
     g_inited = false;
 }
 
 PYBIND11_MODULE(_cli, m)
 {
-    m.doc() = "ems client side hcomm binding (NPU device process)";
+    m.doc() = "ems client side hcomm binding (per-core endpoints + asc::make_multi_channel_handle)";
     m.def("init", &cli_init, py::arg("device_id"), py::arg("rootinfo") = "/etc/hccl_rootinfo.json",
-          py::arg("acl_lib") = "libascendcl.so", py::arg("hcomm_lib") = "libhcomm.so");
+          py::arg("acl_lib") = "libascendcl.so", py::arg("hcomm_lib") = "libhcomm.so", py::arg("n_cores") = 1);
     m.def("local_desc", &cli_local_desc);
     m.def("mem_reg", &cli_mem_reg, py::arg("addr"), py::arg("size"), py::arg("tag") = "kv_hbm");
     m.def("mem_desc", &cli_mem_desc);
     m.def("mem_import", &cli_mem_import, py::arg("mem_desc"));
-    m.def("link_channel", &cli_link_channel, py::arg("peer_desc"), py::arg("hcomm_port"), py::arg("channel_tag"),
-          py::arg("ready_timeout_sec") = 60);
-    m.def("link_channels", &cli_link_channels, py::arg("peer_desc"), py::arg("hcomm_port"), py::arg("channel_tag"),
-          py::arg("count"), py::arg("ready_timeout_sec") = 60);
-    m.def("channel_destroy", &cli_channel_destroy, py::arg("channel"));
+    m.def("make_mc", &cli_make_mc, py::arg("peer_descs"), py::arg("ports"), py::arg("tags"));
+    m.def("destroy_mc", &cli_destroy_mc);
     m.def("close", &cli_close);
 }

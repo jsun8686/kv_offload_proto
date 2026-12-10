@@ -55,46 +55,50 @@ if(_TARGET STREQUAL "kernel" OR _TARGET STREQUAL "all")
     endif()
     include(${ASCENDC_CMAKE})
 
-    # hcomm 头来源（优先级）：
-    # 1) CANN 自带 devkit（9.3.0-beta.1+）：$ASCEND_HOME_PATH/asc 含 adv_api/hcomm 与 impl/，与运行时同包配套；
-    # 2) 回退 asc-comm 源码仓（旧版 CANN）：configure 期重排为 devkit 兼容布局（映射同官方 build_package.sh）。
+    # asccomm 头来源（内核 asc::asccomm 数据面，样例15 同款链）：
+    # 1) CANN devkit（9.3.0 正式随包）：$ASCEND_HOME_PATH/asc/include/comm_api/aicore/asccomm/asccomm.h，
+    #    其相对回溯的 impl/ 在 devkit 树内闭环；
+    # 2) beta.1 无 asccomm → 本地拼装的 toolkit 风格头文件树（asc-comm 仓拼出，见样例15）：
+    #    默认 ~/asc-extra/asc（须含 include/comm_api/aicore/asccomm 与兄弟 impl/ 树），-DASC_EXTRA_ROOT 覆盖。
     # 两种来源均补 CANN 主 include：asc/include/c_api/defs/type.h 依赖 version/asc_devkit_version.h，
     # 该头只在 $ASCEND_HOME_PATH/include/version/ 下（beta 包未随 asc/ 暴露），须显式加 -I。
-    set(HCOMM_INCLUDE_DIRS "")
-    if(EXISTS "$ENV{ASCEND_HOME_PATH}/asc/include/adv_api/hcomm/hcomm.h")
-        list(APPEND HCOMM_INCLUDE_DIRS "$ENV{ASCEND_HOME_PATH}/asc/include")
+    set(ASCCOMM_INCLUDE_DIRS "")
+    set(ASCCOMM_FOUND OFF)
+    if(EXISTS "$ENV{ASCEND_HOME_PATH}/asc/include/comm_api/aicore/asccomm/asccomm.h")
+        list(APPEND ASCOMM_INCLUDE_DIRS "$ENV{ASCEND_HOME_PATH}/asc/include/comm_api/aicore")
+        set(ASCCOMM_FOUND ON)
     else()
-        if(NOT ASC_COMM_ROOT)
-            set(ASC_COMM_ROOT "$ENV{HOME}/asc-comm" CACHE PATH "asc-comm source root for hcomm headers")
+        if(NOT ASC_EXTRA_ROOT)
+            set(ASC_EXTRA_ROOT "$ENV{HOME}/asc-extra/asc" CACHE PATH
+                "toolkit-style assembled asccomm header tree root (include/ + impl/ siblings)")
         endif()
-        if(NOT EXISTS ${ASC_COMM_ROOT}/include/aicore/hcomm/hcomm.h)
-            message(FATAL_ERROR "no bundled devkit at $ENV{ASCEND_HOME_PATH}/asc, and "
-                "${ASC_COMM_ROOT}/include/aicore/hcomm/hcomm.h not found, set -DASC_COMM_ROOT")
+        if(EXISTS "${ASC_EXTRA_ROOT}/include/comm_api/aicore/asccomm/asccomm.h")
+            list(APPEND ASCOMM_INCLUDE_DIRS "${ASC_EXTRA_ROOT}/include/comm_api/aicore")
+            set(ASCCOMM_FOUND ON)
         endif()
-        # asc-comm 源码布局 → devkit 兼容布局（include/aicore/hcomm→adv_api/hcomm，
-        # src/aicore/hcomm→impl/comm_api/aicore/hcomm，hcomm.h 相对回溯在树内闭环）
-        set(HCOMM_COMPAT_DIR ${CMAKE_BINARY_DIR}/hcomm_compat)
-        file(COPY ${ASC_COMM_ROOT}/include/aicore/hcomm/ DESTINATION ${HCOMM_COMPAT_DIR}/include/adv_api/hcomm)
-        file(COPY ${ASC_COMM_ROOT}/src/aicore/hcomm/ DESTINATION ${HCOMM_COMPAT_DIR}/impl/comm_api/aicore/hcomm)
-        list(APPEND HCOMM_INCLUDE_DIRS ${HCOMM_COMPAT_DIR}/include)
+    endif()
+    if(NOT ASCOMM_FOUND)
+        message(FATAL_ERROR "asccomm/asccomm.h not found: CANN devkit 无 asccomm（beta.1），且 "
+            "拼装树缺 ${ASC_EXTRA_ROOT}/include/comm_api/aicore/asccomm/asccomm.h——按样例15 拼装头"
+            "文件树（include/ + impl/ 兄弟布局）或 -DASC_EXTRA_ROOT=<root> 指定")
     endif()
     if(EXISTS "$ENV{ASCEND_HOME_PATH}/include/version/asc_devkit_version.h")
-        list(APPEND HCOMM_INCLUDE_DIRS "$ENV{ASCEND_HOME_PATH}/include")
+        list(APPEND ASCOMM_INCLUDE_DIRS "$ENV{ASCEND_HOME_PATH}/include")
     endif()
 
-ascendc_fatbin_library(kvc_kernel
+    ascendc_fatbin_library(kvc_kernel
 ${CMAKE_CURRENT_SOURCE_DIR}/kvops/kernel/kvc_scatter_rows_alllayer.cpp
 ${CMAKE_CURRENT_SOURCE_DIR}/kvops/kernel/dsa_gather_rmt.cpp
     )
     if(COMMAND ascendc_include_directories)
         ascendc_include_directories(kvc_kernel PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/kvops/kernel
-            ${HCOMM_INCLUDE_DIRS}
+            ${ASCCOMM_INCLUDE_DIRS}
         )
     else()
         target_include_directories(kvc_kernel PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/kvops/kernel
-            ${HCOMM_INCLUDE_DIRS}
+            ${ASCCOMM_INCLUDE_DIRS}
         )
     endif()
 endif()

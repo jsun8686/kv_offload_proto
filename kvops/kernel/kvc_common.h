@@ -2,6 +2,8 @@
  * Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
  * KV offload prototype is licensed under Mulan PSL v2.
  * kvc 内核公共部分：参数布局 / status 写回（UB+MTE3）/ c310 epilogue / 行级传输。
+ * 通信面统一 asc::asccomm（多通道批量接口：make_batch_handle/get_handle_ref/read_nbi/
+ * write_nbi/batch_commit/drain）——批量接口无需 asccomm_init，UB 工作区由 make_batch_handle 绑定。
  * 约束：每个编译单元只定义一个 kernel（fatbin 工具链约束）。
  */
 
@@ -9,11 +11,9 @@
 #define KVC_KERNEL_COMMON_H
 
 #include "kernel_operator.h"
-#include "adv_api/hcomm/hcomm.h"
+#include "asccomm/asccomm.h"
 
 using namespace AscendC;
-
-constexpr uint32_t KVC_HCOMM_WS_SIZE = 512;  // HCOMM_URMA_TMP_BUF_SIZE
 
 // status 槽协议（GM，ub(0) 单槽 8B = statusAddr + blockIdx*64，每 block 独占 64B——
 // flush 按整页 64B 刷出，8B 步进分片会互相覆盖 doneSeq）：
@@ -26,7 +26,8 @@ constexpr uint64_t KVC_STAGE_INIT_OK = 0xE2;
 constexpr uint64_t KVC_STAGE_QUEUE_OK = 0xE3;
 constexpr uint64_t KVC_STAGE_COMMIT_OK = 0xE4;
 
-// 错误码分段：0x1xx=Init、0x2xx=行 Nbi（编码行内偏移）、0x3xx=Commit、0x4xx=Drain
+// 错误码分段（D2d 统一）：0x1xx=表/参数防御、0x2xx=行 Nbi（编码行内偏移）、
+// 0x4xx=batch_commit、0x5xx=drain（[16:24]=hcomm ret）
 struct KvcStatusWriter {
     TPipe pipe;
     TBuf<TPosition::VECOUT> buf;

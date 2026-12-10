@@ -8,9 +8,10 @@
     torch_npu.npu_dsa_gather_rmt_result(h)     结果校验（调用方须已 synchronize）
 eager 语义 = 显式三件组合：submit → torch.npu.synchronize() → result。
 
-流程（单 (blockDim, mode) 点）：建池(n_channels=bd) → 导出三表 → eager warmup 首跑
-    → golden 对拍一次（PASS 行，不计入计时）→ Event 计时（warmup×3 + repeat 中位）
-    → 结果行（time_us / records / moved_MB / BW_GB/s）。
+流程（单 (blockDim, mode) 点）：建池(n_channels=bd, per-core endpoints + make_multi_channel_handle)
+    → 导出表组（rmt_multi_channels/rmt_channel_idx/rmt_kv/rmt_rope）→ eager warmup 首跑 → golden
+    对拍一次（PASS 行，不计入计时）→ Event 计时（warmup×3 + repeat 中位）→ 结果行（time_us /
+    records / moved_MB / BW_GB/s）。
 
 多 blockDim 矩阵 = 外层循环多次调用（每 bd 独立进程）——规避进程内多池重建的
     hcomm device 状态问题（见 doc/dsa_gather_rmt.md 遗留问题）：
@@ -162,9 +163,8 @@ def run_bd(bd, case, ip, port, device, fatbin, mode, repeat):
 
 def _run_bd_inner(bd, case, ip, port, device, fatbin, mode, repeat, pool):
     pool.create_pool(case["hbm"].data_ptr(), case["hbm"].numel() * 2, fatbin, n_channels=bd)
-    rmt_ch, rmt_kv, rmt_rope = pool.export_full_rmt_pool(case["host_kv"], case["host_rope"],
-                                                         BLOCK_SIZE, KV_DIM, ROPE_DIM, case["perm"],
-                                                         n_core=bd)
+    rmt_multi_channels, rmt_channel_idx, rmt_kv, rmt_rope = pool.export_full_rmt_pool(
+        case["host_kv"], case["host_rope"], BLOCK_SIZE, KV_DIM, ROPE_DIM, case["perm"], n_core=bd)
     kv4 = case["res_kv"].view(case["res_kv"].shape[0], BLOCK_SIZE, 1, KV_DIM)
     rope4 = case["res_rope"].view(case["res_rope"].shape[0], BLOCK_SIZE, 1, ROPE_DIM)
     bs = case["mask"].shape[0]
@@ -172,9 +172,10 @@ def _run_bd_inner(bd, case, ip, port, device, fatbin, mode, repeat, pool):
     def submit():
         return torch_npu.npu_dsa_gather_rmt_submit(
             kv4, rope4, case["res_tbl"], case["host_tbl"], case["pool_idx"], case["topk"],
-            case["slots"], case["mask"], BLOCK_SIZE, bs, rmt_ch, rmt_kv, rmt_rope, block_dim=bd)
+            case["slots"], case["mask"], BLOCK_SIZE, bs, rmt_multi_channels, rmt_channel_idx,
+            rmt_kv, rmt_rope, block_dim=bd)
 
-    # eager warmup 首跑（hcomm.Init 图外纪律）：显式三件组合 + 正确性对拍（不计入计时）
+    # eager warmup 首跑（fatbin lazy load 图外纪律）：显式三件组合 + 正确性对拍（不计入计时）
     h = submit()
     torch.npu.synchronize()
     torch_npu.npu_dsa_gather_rmt_result(h)
