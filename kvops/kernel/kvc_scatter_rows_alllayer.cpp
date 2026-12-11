@@ -149,6 +149,11 @@ extern "C" __global__ __aicore__ void kvc_scatter_rows_alllayer(uint64_t mcTable
     KvcStatusSet(w, 0, KVC_STAGE_COMMIT_OK);
     int32_t ret = queued > 0 ? asccomm.drain(bh) : asc::HCOMM_SUCCESS;  // 无行归属本核时无需等待
     KvcStatusSet(w, 1, queued);  // 诊断区：本核搬运行数（poll 不读）
+    // dump v2 自证字：word2 = (coreCount<<32)|rowCnt（内核视角入参，核对 HostArgs 交付）；
+    // word3 = 构建标签（fatbin 新旧自证——函数名跨版本不变，陈旧二进制按旧签名解释新参数块
+    // 时行数/内容皆错且自报成功，正是 288 行+NaN 垃圾的候选解释之一）
+    KvcStatusSet(w, 2, (static_cast<uint64_t>(coreCount) << 32) | (rowCount & 0xFFFFFFFFULL));
+    KvcStatusSet(w, 3, 0x64D2D11ULL);
     KvcStatusFinish(w, ret == asc::HCOMM_SUCCESS ? 0 : 0x500 + (static_cast<uint64_t>(ret) & 0xFFFFFF));
     KvcKernelEpilogue();
 }

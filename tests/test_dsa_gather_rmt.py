@@ -125,8 +125,10 @@ def golden_check_prefill(res_kv, res_rope, pool_idx, topk, slots, mask, ctx, nod
     return int(written.numel())
 
 
-def _dump_head(t):
-    return [int(v) for v in t[:8].tolist()]
+def _dump_bits(t):
+    """前 8 元素的 fp16 位型（int16 重释）——NaN 安全且位型可判垃圾来源：
+    0x7Exx≈未初始化 HBM、0x1200xxxx≈地址/WQE 控制字节泄漏、正常 staging 值可人工比对。"""
+    return [int(v) for v in t[:8].view(torch.int16).tolist()]
 
 
 def golden_check_dump(res_kv, res_rope, pool_idx, topk, slots, mask, ctx, node_num, show=6):
@@ -179,6 +181,9 @@ def golden_check_dump(res_kv, res_rope, pool_idx, topk, slots, mask, ctx, node_n
             tag, n, int(ms.sum()), int(mp.sum()), int(mz.sum()), other))
     _report("kv", kv_ms, kv_mp, kv_mz)
     _report("rope", rope_ms, rope_mp, rope_mz)
+    print("[dump] NaN census: kv=%d/%d rope=%d/%d" % (
+        int(torch.isnan(kv_act).sum()), kv_act.numel(),
+        int(torch.isnan(rope_act).sum()), rope_act.numel()))
 
     for tag, m in (("rope:pattern", rope_mp), ("rope:zero", rope_mz),
                    ("rope:other", ~(rope_ms | rope_mp | rope_mz))):
@@ -190,13 +195,14 @@ def golden_check_dump(res_kv, res_rope, pool_idx, topk, slots, mask, ctx, node_n
     if int(bad.sum()) == 0:
         print("[dump] all records match staging — 写路径本次正确（golden 等价 PASS）")
     for i in bad.nonzero().flatten()[:show].tolist():
-        print("[dump] sample dest_row=%d src=%d seg_local=%d blk=%d off=%d\n"
-              "        kv   act=%s stage=%s pat=%s\n"
-              "        rope act=%s stage=%s pat=%s" % (
+        kv0 = float(kv_act[i][0])  # staging 首元素 = src%512（fill_staging 自识别值）
+        print("[dump] sample dest_row=%d src=%d seg_local=%d blk=%d off=%d kv_act0=%r\n"
+              "        kv   bits act=%s\n             stage=%s\n             pat  =%s\n"
+              "        rope bits act=%s\n              stage=%s\n              pat  =%s" % (
                   int(written[i]), int(src[i]), int(seg_local[i]), int(src[i]) // BLOCK_SIZE,
-                  int(src[i]) % BLOCK_SIZE, _dump_head(kv_act[i]), _dump_head(kv_stage[i]),
-                  _dump_head(kv_pat[i]), _dump_head(rope_act[i]), _dump_head(rope_stage[i]),
-                  _dump_head(rope_pat[i])))
+                  int(src[i]) % BLOCK_SIZE, kv0,
+                  _dump_bits(kv_act[i]), _dump_bits(kv_stage[i]), _dump_bits(kv_pat[i]),
+                  _dump_bits(rope_act[i]), _dump_bits(rope_stage[i]), _dump_bits(rope_pat[i])))
 
     touched = kv_flat.ne(SENTINEL).any(dim=1) | rope_flat.ne(SENTINEL).any(dim=1)
     extra = int((touched.cpu() & ~expected_sources.ge(0)).sum())
@@ -306,9 +312,13 @@ def _run_bd_inner(bd, case, ip, port, device, fatbin, mode, repeat, pool, prefil
         n = golden_check_prefill(case["res_kv"], case["res_rope"], case["pool_idx"], case["topk"],
                                  case["slots"], case["mask"], case["ctx"], pool.node_num)
     elif dump:
-        # dump 分类诊断：正常导出（写路径跑过）后逐记录判归属（staging/pattern/zero/other）
-        print("[dump] scatter word1 (rows queued per core) = %s" %
-              pool.status_diag(pool.last_write_status, block_dim=bd))
+        # dump v2：状态槽全 4 字 + python 侧 rowcnt 自证，随后逐记录分类
+        # （word1=本核 queued 行数；word2=(coreCount<<32)|rowCnt 内核视角；word3=构建标签）
+        words = pool.status_diag(pool.last_write_status, block_dim=bd)
+        print("[dump] scatter status words per core: %s" % [
+            " ".join("w%d=0x%016x" % (i, w) for i, w in enumerate(ws)) for ws in words])
+        print("[dump] python rowcnt=%d — 核对: w1低32=queued（应=python rowcnt）、"
+              "w2=内核视角 rowCnt、w3=0x64d2d11（构建标签，不符即 fatbin 陈旧）" % pool.last_write_rowcnt)
         n = golden_check_dump(case["res_kv"], case["res_rope"], case["pool_idx"], case["topk"],
                               case["slots"], case["mask"], case["ctx"], pool.node_num)
         print("[test] dump done (bd=%d records=%d)" % (bd, n))
