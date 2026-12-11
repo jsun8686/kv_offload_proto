@@ -18,6 +18,10 @@ public:
     int Init(const std::string &aclLibPath);
     // 段整块申请（2MB 对齐；失败返回 nullptr）
     void *SegAlloc(uint64_t sizeBytes, uint32_t poolId, uint32_t segIndex);
+    // 方案6 诊断：段预填充确定性图案（fp16 元素 E → ((E/512)%512)+(E%512)，host 生成 + H2D）。
+    // 客户端可跳过批量写（scatter/write_nbi 路径）直接 gather 读回对拍，判别读/写路径责任。
+    // 与 DispatchLoop 同线程调用（依赖线程 device 上下文，同 SegAlloc 约束）。
+    int SegPrefillPattern(uint32_t poolId, uint32_t segIndex, uint64_t sizeBytes);
     // 释放段内存；unregister 回调由调用方（ctrl_server）先行处理 hcomm 侧
     int SegFree(uint32_t poolId, uint32_t segIndex);
     // 池销毁：释放该 pool 全部段
@@ -43,6 +47,7 @@ private:
     void *aclLibHandle_ = nullptr;
     int32_t (*aclrtMallocFn_)(void **, uint64_t, int32_t) = nullptr;  // policy 0 = HUGE_FIRST（PoC 同款）
     int32_t (*aclrtFreeFn_)(void *) = nullptr;
+    int32_t (*aclrtMemcpyFn_)(void *, uint64_t, const void *, uint64_t, int32_t) = nullptr;  // kind 1 = H2D
 };
 
 #endif  // EMSD_POOL_MGR_H

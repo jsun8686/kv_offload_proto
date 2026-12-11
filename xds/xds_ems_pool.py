@@ -246,7 +246,7 @@ class EmsPool:
     # 内核寻址约定（gather_selection_rmt）：块内 kv 连续 / 块内 rope 连续，addr 表给每块基址。
     # perm[q] = 块 q 的全局槽位（None 恒等：段 q//per_node、槽 q%per_node）。
     def export_full_rmt_pool(self, full_kv, full_rope, block_size: int, kv_dim: int, rope_dim: int,
-                             perm=None, stream: int = 0, n_core: int = 1):
+                             perm=None, stream: int = 0, n_core: int = 1, prefill: bool = False):
         if self.pool is None or not self.mc:
             raise RuntimeError("pool not created")
         n = self.node_num
@@ -277,6 +277,26 @@ class EmsPool:
                 raise ValueError("perm must be a permutation of [0, f_blk)")
         route = gslot // per_node   # 块 q 所在段
         slot = gslot % per_node     # 段内槽位
+
+        if prefill:
+            # 方案6 诊断模式：不构造段内容、不跑批量写（scatter/write_nbi 路径全跳过）。
+            # 池内容 = emsd SegAlloc 后预填充图案（fp16 元素 E → ((E//512)%512)+(E%512)，
+            # 布局无关整段覆盖）。仅支持恒等 perm（表地址即内容地址）；表组照常构建下发。
+            kv_rows_full = per_node * block_size
+            blk_kv_bytes = block_size * kv_dim * 2
+            blk_rope_bytes = block_size * rope_dim * 2
+            rope_region_off = kv_rows_full * self.row_bytes
+            seg_base = self.seg_base_table
+            if self.mc_table.shape[0] < n_core:
+                raise ValueError("n_core={} exceeds linked cores (re-create pool with larger n_channels)".format(
+                    n_core))
+            route = route.to(dev)
+            slot = slot.to(dev)
+            rmt_multi_channels = self.mc_table  # int64 [n_core]
+            rmt_channel_idx = route            # int64 [f_blk]
+            rmt_kv_addr = seg_base[route] + slot * blk_kv_bytes
+            rmt_rope_addr = seg_base[route] + rope_region_off + slot * blk_rope_bytes
+            return rmt_multi_channels, rmt_channel_idx, rmt_kv_addr, rmt_rope_addr
 
         # 段内容：[n, per_node*BS, D]（kv/rope 各一份，槽序连续；尾段不满留 0）
         seg_kv = torch.zeros((n, per_node * block_size, kv_dim), dtype=full_kv.dtype, device=dev)

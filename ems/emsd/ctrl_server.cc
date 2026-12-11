@@ -444,6 +444,13 @@ int EmsdCtrlServer::OnSegAllocImpl(const KvSegAllocReq &req, KvSegAllocResp &res
         resp.status = KV_ERR_NO_RESOURCE;
         return resp.status;
     }
+    // 方案6 诊断：段预填充确定性图案（fp16 元素 E → ((E/512)%512)+(E%512)）。
+    // 始终执行（正常路径导出会全量覆写，无副作用）；失败视为资源错误回滚。
+    if (pool_.SegPrefillPattern(req.poolId, req.segIndex, req.segSizeBytes) != 0) {
+        (void)pool_.SegFree(req.poolId, req.segIndex);
+        resp.status = KV_ERR_NO_RESOURCE;
+        return resp.status;
+    }
     int ret = hcomm_.SegRegister(req.segIndex, req.poolId, base, req.segSizeBytes, req.hcommListenPort, req.channelTag);
     if (ret != KV_OK) {
         (void)pool_.SegFree(req.poolId, req.segIndex);

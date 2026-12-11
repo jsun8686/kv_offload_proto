@@ -9,6 +9,7 @@
 #include "pool_mgr.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <dlfcn.h>
 
 namespace {
@@ -17,6 +18,20 @@ constexpr uint64_t SEG_ALIGN = 2ULL * 1024 * 1024;  // 2MB 对齐
 uint64_t AlignUp(uint64_t v, uint64_t a)
 {
     return (v + a - 1) / a * a;
+}
+
+// 整数 v（0..2047）→ IEEE fp16 位型（避免依赖 __fp16 类型的编译器差异）：
+// v ∈ [2^k, 2^(k+1)) → (15+k)<<10 | (v-2^k)<<(10-k)；v=0 → 0
+uint16_t Fp16BitsFromInt(uint32_t v)
+{
+    if (v == 0) {
+        return 0;
+    }
+    uint32_t k = 0;
+    while ((1ULL << (k + 1)) <= v) {
+        ++k;
+    }
+    return static_cast<uint16_t>(((15U + k) << 10) | ((v - (1U << k)) << (10U - k)));
 }
 }  // namespace
 
@@ -32,6 +47,10 @@ int EmsdPoolMgr::Init(const std::string &aclLibPath)
     if (aclrtMallocFn_ == nullptr || aclrtFreeFn_ == nullptr) {
         printf("[emsd][ERROR] pool dlsym aclrtMalloc/aclrtFree failed: %s\n", dlerror());
         return -1;
+    }
+    aclrtMemcpyFn_ = reinterpret_cast<decltype(aclrtMemcpyFn_)>(dlsym(aclLibHandle_, "aclrtMemcpy"));
+    if (aclrtMemcpyFn_ == nullptr) {
+        printf("[emsd][WARN] pool dlsym aclrtMemcpy failed（预填充不可用）: %s\n", dlerror());
     }
     return 0;
 }
@@ -54,6 +73,36 @@ void *EmsdPoolMgr::SegAlloc(uint64_t sizeBytes, uint32_t poolId, uint32_t segInd
     printf("[emsd] SegAlloc ok, poolId=%u segIndex=%u base=%p size=%llu mem=hbm\n", poolId, segIndex, base,
            (unsigned long long)aligned);
     return base;
+}
+
+int EmsdPoolMgr::SegPrefillPattern(uint32_t poolId, uint32_t segIndex, uint64_t sizeBytes)
+{
+    auto it = segs_.find(SegKey{poolId, segIndex});
+    if (it == segs_.end() || sizeBytes == 0 || (sizeBytes & 1ULL) != 0ULL || aclrtMemcpyFn_ == nullptr) {
+        return -1;
+    }
+    const uint64_t bytes = sizeBytes < it->second.size ? sizeBytes : it->second.size;
+    const uint64_t elems = bytes / 2ULL;  // fp16 元素数
+    // host 侧生成图案（与客户端 golden 公式严格一致）：元素 E → ((E/512)%512)+(E%512)，值域 0..1022
+    uint16_t *host = static_cast<uint16_t *>(malloc(bytes));
+    if (host == nullptr) {
+        printf("[emsd][ERROR] SegPrefillPattern malloc failed, bytes=%llu\n", (unsigned long long)bytes);
+        return -1;
+    }
+    for (uint64_t e = 0; e < elems; ++e) {
+        const uint32_t v = static_cast<uint32_t>(((e / 512ULL) % 512ULL) + (e % 512ULL));
+        host[e] = Fp16BitsFromInt(v);
+    }
+    // ACL_MEMCPY_HOST_TO_DEVICE = 1（acl_rt.h 常量；对齐 PoC 用法不引 CANN 头）
+    const int32_t ret = aclrtMemcpyFn_(it->second.base, bytes, host, bytes, 1);
+    free(host);
+    if (ret != 0) {
+        printf("[emsd][ERROR] SegPrefillPattern memcpy failed, poolId=%u segIndex=%u ret=%d\n", poolId, segIndex, ret);
+        return -1;
+    }
+    printf("[emsd] SegPrefillPattern ok, poolId=%u segIndex=%u bytes=%llu elems=%llu\n", poolId, segIndex,
+           (unsigned long long)bytes, (unsigned long long)elems);
+    return 0;
 }
 
 int EmsdPoolMgr::SegFree(uint32_t poolId, uint32_t segIndex)

@@ -88,6 +88,42 @@ def golden_check(host_kv, host_rope, res_kv, res_rope, pool_idx, topk, slots, ma
     return int(written.numel())
 
 
+def golden_check_prefill(res_kv, res_rope, pool_idx, topk, slots, mask, ctx, node_num):
+    """方案6 预填充对拍（恒等布局）：池内容为 emsd SegAlloc 预填充图案——
+    段内 fp16 元素 E 的值 = ((E//512)%512) + (E%512)（值域 0..1022，fp16 精确；每段同图案）。
+    读地址映射（恒等 perm，段内相对）：段内槽位序 seg_local = 源槽位 mod 每段槽数；
+    kv 元素 E = seg_local*kv_dim + i；rope 元素 E = 每段槽数*kv_dim + seg_local*rope_dim + j。"""
+    bs = ctx["bs"]
+    active = mask.cpu().to(torch.bool)
+    batch_rows = torch.arange(bs, dtype=torch.int64).view(-1, 1).expand_as(active)
+    source_slots = (pool_idx.cpu().view(-1, 1).to(torch.int64) * ctx["host_slots_per_entry"] +
+                    topk.cpu().to(torch.int64))[active]
+    dest_flat = (batch_rows * ctx["res_slots_per_req"] + slots.cpu().to(torch.int64))[active]
+    expected_sources = torch.full((ctx["res_blk_num"] * BLOCK_SIZE,), -1, dtype=torch.int64)
+    expected_sources[dest_flat] = source_slots
+    written = expected_sources.ge(0).nonzero(as_tuple=False).flatten()
+    src = expected_sources.index_select(0, written)
+
+    def _pattern(elems):  # 元素序号张量 → 期望值（fp16）
+        return ((elems // 512) % 512 + elems % 512).to(torch.float16)
+
+    seg_slots = -(-ctx["host_blk_num"] // node_num) * BLOCK_SIZE  # per_node*BS（每段槽数）
+    seg_local = src % seg_slots  # 恒等布局：读地址的段内槽位序
+    kv_elems = seg_local.view(-1, 1) * KV_DIM + torch.arange(KV_DIM).view(1, -1)
+    rope_base = seg_slots * KV_DIM  # 段内 rope 区元素序号基
+    rope_elems = rope_base + seg_local.view(-1, 1) * ROPE_DIM + torch.arange(ROPE_DIM).view(1, -1)
+    kv_exp = _pattern(kv_elems)
+    rope_exp = _pattern(rope_elems)
+    kv_flat = res_kv.view(-1, KV_DIM)
+    rope_flat = res_rope.view(-1, ROPE_DIM)
+    dev_idx = written.to(res_kv.device)
+    assert torch.equal(kv_flat.index_select(0, dev_idx).cpu(), kv_exp), "kv records mismatch (prefill)"
+    assert torch.equal(rope_flat.index_select(0, dev_idx).cpu(), rope_exp), "rope records mismatch (prefill)"
+    touched = kv_flat.ne(SENTINEL).any(dim=1) | rope_flat.ne(SENTINEL).any(dim=1)
+    assert torch.equal(touched.cpu(), expected_sources.ge(0)), "untouched destinations mismatch (prefill)"
+    return int(written.numel())
+
+
 def build_case(bs, query_count, key_len, misses_per_req, perm, dev):
     """按参数构造张量组与索引元数据（推导量与 golden 语义对齐）。"""
     host_blk_per_req = key_len // BLOCK_SIZE
@@ -97,7 +133,8 @@ def build_case(bs, query_count, key_len, misses_per_req, perm, dev):
     res_blk_num = bs * res_blk_per_req
     pool_rows = host_blk_num * BLOCK_SIZE * (KV_DIM + ROPE_DIM) // KV_DIM
     ctx = dict(bs=bs, host_slots_per_entry=host_blk_per_req * BLOCK_SIZE,
-               res_slots_per_req=res_blk_per_req * BLOCK_SIZE, res_blk_num=res_blk_num)
+               res_slots_per_req=res_blk_per_req * BLOCK_SIZE, res_blk_num=res_blk_num,
+               host_blk_num=host_blk_num)
 
     hbm_elems = (host_blk_num + res_blk_num) * BLOCK_SIZE * (KV_DIM + ROPE_DIM)
     hbm = torch.empty(hbm_elems, dtype=torch.float16, device=dev)
@@ -148,7 +185,7 @@ def median_us(launch, repeat):
     return ts[len(ts) // 2]
 
 
-def run_bd(bd, case, ip, port, device, fatbin, mode, repeat):
+def run_bd(bd, case, ip, port, device, fatbin, mode, repeat, prefill=False):
     """单 bd 点：建池 → 导出 → eager warmup+对拍 → eager/graph 计时。
 
     pool.destroy 进 finally：任何失败（内核 errCode/poll 超时）都保证通道/池清理执行
@@ -156,15 +193,18 @@ def run_bd(bd, case, ip, port, device, fatbin, mode, repeat):
     """
     pool = EmsPool(ip, port, device, layer_num=1, layer_rows=case["pool_rows"], row_bytes=KV_DIM * 2)
     try:
-        return _run_bd_inner(bd, case, ip, port, device, fatbin, mode, repeat, pool)
+        return _run_bd_inner(bd, case, ip, port, device, fatbin, mode, repeat, pool, prefill)
     finally:
         pool.destroy()
 
 
-def _run_bd_inner(bd, case, ip, port, device, fatbin, mode, repeat, pool):
+def _run_bd_inner(bd, case, ip, port, device, fatbin, mode, repeat, pool, prefill=False):
+    if prefill and case["perm"] is not None:
+        raise ValueError("--prefill 仅支持恒等布局（不要同时传 --perm）")
     pool.create_pool(case["hbm"].data_ptr(), case["hbm"].numel() * 2, fatbin, n_channels=bd)
     rmt_multi_channels, rmt_channel_idx, rmt_kv, rmt_rope = pool.export_full_rmt_pool(
-        case["host_kv"], case["host_rope"], BLOCK_SIZE, KV_DIM, ROPE_DIM, case["perm"], n_core=bd)
+        case["host_kv"], case["host_rope"], BLOCK_SIZE, KV_DIM, ROPE_DIM, case["perm"], n_core=bd,
+        prefill=prefill)
     kv4 = case["res_kv"].view(case["res_kv"].shape[0], BLOCK_SIZE, 1, KV_DIM)
     rope4 = case["res_rope"].view(case["res_rope"].shape[0], BLOCK_SIZE, 1, ROPE_DIM)
     bs = case["mask"].shape[0]
@@ -179,9 +219,15 @@ def _run_bd_inner(bd, case, ip, port, device, fatbin, mode, repeat, pool):
     h = submit()
     torch.npu.synchronize()
     torch_npu.npu_dsa_gather_rmt_result(h)
-    n = golden_check(case["host_kv"], case["host_rope"], case["res_kv"], case["res_rope"],
-                     case["pool_idx"], case["topk"], case["slots"], case["mask"], case["ctx"])
-    print("[test] golden PASS (bd=%d records=%d perm=%s)" % (bd, n, "on" if case["perm"] is not None else "off"))
+    if prefill:
+        # 方案6：池内容为 emsd 预填充图案（写路径全跳过），只对拍 gather 读回
+        n = golden_check_prefill(case["res_kv"], case["res_rope"], case["pool_idx"], case["topk"],
+                                 case["slots"], case["mask"], case["ctx"], pool.node_num)
+    else:
+        n = golden_check(case["host_kv"], case["host_rope"], case["res_kv"], case["res_rope"],
+                         case["pool_idx"], case["topk"], case["slots"], case["mask"], case["ctx"])
+    print("[test] golden PASS (bd=%d records=%d perm=%s%s)" % (
+        bd, n, "on" if case["perm"] is not None else "off", " prefill" if prefill else ""))
 
     results = {}
     if mode in ("eager", "both"):
@@ -209,9 +255,13 @@ def main():
     ap.add_argument("--block-dim", type=int, default=1, help="每进程单值（多 bd 用外层循环独立进程）")
     ap.add_argument("--mode", type=str, default="both", choices=["eager", "graph", "both"])
     ap.add_argument("--repeat", type=int, default=10)
+    ap.add_argument("--prefill", action="store_true",
+                    help="方案6 诊断：池内容用 emsd SegAlloc 预填充图案，跳过批量写（scatter/write_nbi），"
+                         "只测 gather 读路径（与 --perm 互斥）")
     args = ap.parse_args()
     assert args.query_count > 0 and args.key_len % BLOCK_SIZE == 0 and 0 < args.misses_per_req <= args.query_count, \
         "query_count>0, key_len must be multiple of BLOCK_SIZE(128), 0<misses_per_req<=query_count"
+    assert not (args.prefill and args.perm), "--prefill 与 --perm 互斥"
 
     torch.manual_seed(42)
     dev = torch.device("npu", args.device)
@@ -227,10 +277,10 @@ def main():
     print("[test] bs=%d query_count=%d key_len=%d misses_per_req=%d → records=%d rec_bytes=%d moved=%.1f MB" % (
         args.bs, args.query_count, args.key_len, args.misses_per_req,
         case["records"], REC_BYTES, case["records"] * REC_BYTES / 1e6))
-    print("[test] point: block_dim=%d mode=%s repeat=%d perm=%s" % (
-        bd, args.mode, args.repeat, "on" if args.perm else "off"))
+    print("[test] point: block_dim=%d mode=%s repeat=%d perm=%s prefill=%s" % (
+        bd, args.mode, args.repeat, "on" if args.perm else "off", "on" if args.prefill else "off"))
 
-    res = run_bd(bd, case, ip, int(port), args.device, fatbin, args.mode, args.repeat)
+    res = run_bd(bd, case, ip, int(port), args.device, fatbin, args.mode, args.repeat, prefill=args.prefill)
     moved = case["records"] * REC_BYTES
     for m, us in res.items():
         bw = moved / (us / 1e6) / 1e9
