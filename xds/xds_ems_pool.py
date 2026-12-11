@@ -69,6 +69,7 @@ class EmsPool:
         self._status_base = 0
         self._status_count = 0
         self._status_cursor = 0
+        self.last_write_status = None  # 最近一次 batch write 的状态槽（status_diag 用）
         # 单次 launch 写行数上限（WJE 深度保护，见 batch_write_alllayers 注释）
         self._write_chunk_rows = 512
 
@@ -231,11 +232,18 @@ class EmsPool:
         # 单 launch 全段路由（D2d）：每核用自己的 multi_channel_handle（mc_table[core]），
         # 行→段 KvcNodeOf 核内直算 + seg_base_table 段基址；槽区 = blockDim（每核独立 64B 槽）
         status = self.next_status(block_dim)
+        self.last_write_status = status  # dump 诊断：暴露给调用方读 word1（本核搬运行数）
         _kvops.export_alllayer(self.mc_table.data_ptr(), self.seg_base_table.data_ptr(),
                                self.per_layer_seg_rows, self.row_bytes, row_lo, row_cnt, self.layer_num,
                                _ptr(src_layer0_base), src_layer_stride, self.stripe_rows, self.node_num,
                                status, stream, block_dim)
         return status
+
+    def status_diag(self, status: int, block_dim: int = 1):
+        """读各核状态槽 word1（诊断值：scatter = 本核搬运行数；其余 op 语义见内核注释）。"""
+        if _kvops is None:
+            raise RuntimeError("kvops ext missing")
+        return [_kvops.peek_status(status + b * 64 + 8) for b in range(block_dim)]
 
     # ── 完成等待：聚合各核状态槽（单 launch 全段路由后槽区 = blockDim） ──────────
     # ==== V1.1/V2：full 池两区导出（每段 kv 大区 + rope 大区）并生成 full_rmt_* 表 ====

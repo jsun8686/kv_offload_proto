@@ -25,6 +25,7 @@ eager 语义 = 显式三件组合：submit → torch.npu.synchronize() → resul
 用法：python -m tests.test_dsa_gather_rmt --device 0 --ems-master <ip:port>
     [--bs 4 --query-count 256 --key-len 4096 --misses-per-req 64]
     [--block-dim 1] [--mode eager|graph|both] [--repeat 10] [--perm]
+    [--prefill]（方案6：跳写只读对拍图案）[--dump]（写路径落地分类诊断）
 """
 
 import argparse
@@ -124,6 +125,85 @@ def golden_check_prefill(res_kv, res_rope, pool_idx, topk, slots, mask, ctx, nod
     return int(written.numel())
 
 
+def _dump_head(t):
+    return [int(v) for v in t[:8].tolist()]
+
+
+def golden_check_dump(res_kv, res_rope, pool_idx, topk, slots, mask, ctx, node_num, show=6):
+    """dump 分类诊断（正常导出后 gather 读回，不 assert）：逐记录判定实际值归属——
+    staging 命中=写正确落地；pattern 命中=写未落地（池底还是 emsd 预填充图案，
+    H1 未注册本地源/写不可见）；zero=引擎读到全零源；other=错位/损坏（样本人工定位）。
+    注：n=1 及常用配置下 kv 区两候选恒等（staging 公式与图案在 kv 区同构，双计数属预期），
+    rope 区（staging 含 +1024 基）才是判别主战场。"""
+    bs = ctx["bs"]
+    active = mask.cpu().to(torch.bool)
+    batch_rows = torch.arange(bs, dtype=torch.int64).view(-1, 1).expand_as(active)
+    source_slots = (pool_idx.cpu().view(-1, 1).to(torch.int64) * ctx["host_slots_per_entry"] +
+                    topk.cpu().to(torch.int64))[active]
+    dest_flat = (batch_rows * ctx["res_slots_per_req"] + slots.cpu().to(torch.int64))[active]
+    expected_sources = torch.full((ctx["res_blk_num"] * BLOCK_SIZE,), -1, dtype=torch.int64)
+    expected_sources[dest_flat] = source_slots
+    written = expected_sources.ge(0).nonzero(as_tuple=False).flatten()
+    src = expected_sources.index_select(0, written)
+
+    seg_slots = -(-ctx["host_blk_num"] // node_num) * BLOCK_SIZE
+    seg_local = src % seg_slots
+
+    def _pattern(elems):  # 元素序号张量 → 池底图案期望值（fp16）
+        return ((elems // 512) % 512 + elems % 512).to(torch.float16)
+
+    ar_kv = torch.arange(KV_DIM, dtype=torch.float16).view(1, -1)
+    ar_rope = torch.arange(ROPE_DIM, dtype=torch.float16).view(1, -1)
+    kv_stage = (src % 512).to(torch.float16).view(-1, 1) + ar_kv          # 候选1：staging（写落地）
+    rope_stage = (src % 512).to(torch.float16).view(-1, 1) + ar_rope + 1024
+    kv_pat = _pattern(seg_local.view(-1, 1) * KV_DIM + ar_kv)             # 候选2：池底图案（写未落地）
+    rope_pat = _pattern(seg_slots * KV_DIM + seg_local.view(-1, 1) * ROPE_DIM + ar_rope)
+
+    kv_flat = res_kv.view(-1, KV_DIM)
+    rope_flat = res_rope.view(-1, ROPE_DIM)
+    dev_idx = written.to(res_kv.device)
+    kv_act = kv_flat.index_select(0, dev_idx).cpu()
+    rope_act = rope_flat.index_select(0, dev_idx).cpu()
+
+    kv_ms = (kv_act == kv_stage).all(dim=1)
+    kv_mp = (kv_act == kv_pat).all(dim=1)
+    kv_mz = (kv_act == 0).all(dim=1)
+    rope_ms = (rope_act == rope_stage).all(dim=1)
+    rope_mp = (rope_act == rope_pat).all(dim=1)
+    rope_mz = (rope_act == 0).all(dim=1)
+    n = int(written.numel())
+
+    def _report(tag, ms, mp, mz):
+        other = n - int((ms | mp | mz).sum())
+        print("[dump] %-5s records=%d staging=%d pattern=%d zero=%d other=%d" % (
+            tag, n, int(ms.sum()), int(mp.sum()), int(mz.sum()), other))
+    _report("kv", kv_ms, kv_mp, kv_mz)
+    _report("rope", rope_ms, rope_mp, rope_mz)
+
+    for tag, m in (("rope:pattern", rope_mp), ("rope:zero", rope_mz),
+                   ("rope:other", ~(rope_ms | rope_mp | rope_mz))):
+        ids = m.nonzero().flatten()
+        if ids.numel():
+            print("[dump] %s n=%d src_slots[:24]=%s" % (tag, int(ids.numel()), src[ids][:24].tolist()))
+
+    bad = ~(kv_ms & rope_ms)
+    if int(bad.sum()) == 0:
+        print("[dump] all records match staging — 写路径本次正确（golden 等价 PASS）")
+    for i in bad.nonzero().flatten()[:show].tolist():
+        print("[dump] sample dest_row=%d src=%d seg_local=%d blk=%d off=%d\n"
+              "        kv   act=%s stage=%s pat=%s\n"
+              "        rope act=%s stage=%s pat=%s" % (
+                  int(written[i]), int(src[i]), int(seg_local[i]), int(src[i]) // BLOCK_SIZE,
+                  int(src[i]) % BLOCK_SIZE, _dump_head(kv_act[i]), _dump_head(kv_stage[i]),
+                  _dump_head(kv_pat[i]), _dump_head(rope_act[i]), _dump_head(rope_stage[i]),
+                  _dump_head(rope_pat[i])))
+
+    touched = kv_flat.ne(SENTINEL).any(dim=1) | rope_flat.ne(SENTINEL).any(dim=1)
+    extra = int((touched.cpu() & ~expected_sources.ge(0)).sum())
+    print("[dump] untouched-violation rows=%d (written outside expected set)" % extra)
+    return n
+
+
 def build_case(bs, query_count, key_len, misses_per_req, perm, dev):
     """按参数构造张量组与索引元数据（推导量与 golden 语义对齐）。"""
     host_blk_per_req = key_len // BLOCK_SIZE
@@ -185,7 +265,7 @@ def median_us(launch, repeat):
     return ts[len(ts) // 2]
 
 
-def run_bd(bd, case, ip, port, device, fatbin, mode, repeat, prefill=False):
+def run_bd(bd, case, ip, port, device, fatbin, mode, repeat, prefill=False, dump=False):
     """单 bd 点：建池 → 导出 → eager warmup+对拍 → eager/graph 计时。
 
     pool.destroy 进 finally：任何失败（内核 errCode/poll 超时）都保证通道/池清理执行
@@ -193,14 +273,16 @@ def run_bd(bd, case, ip, port, device, fatbin, mode, repeat, prefill=False):
     """
     pool = EmsPool(ip, port, device, layer_num=1, layer_rows=case["pool_rows"], row_bytes=KV_DIM * 2)
     try:
-        return _run_bd_inner(bd, case, ip, port, device, fatbin, mode, repeat, pool, prefill)
+        return _run_bd_inner(bd, case, ip, port, device, fatbin, mode, repeat, pool, prefill, dump)
     finally:
         pool.destroy()
 
 
-def _run_bd_inner(bd, case, ip, port, device, fatbin, mode, repeat, pool, prefill=False):
+def _run_bd_inner(bd, case, ip, port, device, fatbin, mode, repeat, pool, prefill=False, dump=False):
     if prefill and case["perm"] is not None:
         raise ValueError("--prefill 仅支持恒等布局（不要同时传 --perm）")
+    if prefill and dump:
+        raise ValueError("--prefill 与 --dump 互斥（dump 走正常导出写路径）")
     pool.create_pool(case["hbm"].data_ptr(), case["hbm"].numel() * 2, fatbin, n_channels=bd)
     rmt_multi_channels, rmt_channel_idx, rmt_kv, rmt_rope = pool.export_full_rmt_pool(
         case["host_kv"], case["host_rope"], BLOCK_SIZE, KV_DIM, ROPE_DIM, case["perm"], n_core=bd,
@@ -223,11 +305,19 @@ def _run_bd_inner(bd, case, ip, port, device, fatbin, mode, repeat, pool, prefil
         # 方案6：池内容为 emsd 预填充图案（写路径全跳过），只对拍 gather 读回
         n = golden_check_prefill(case["res_kv"], case["res_rope"], case["pool_idx"], case["topk"],
                                  case["slots"], case["mask"], case["ctx"], pool.node_num)
+    elif dump:
+        # dump 分类诊断：正常导出（写路径跑过）后逐记录判归属（staging/pattern/zero/other）
+        print("[dump] scatter word1 (rows queued per core) = %s" %
+              pool.status_diag(pool.last_write_status, block_dim=bd))
+        n = golden_check_dump(case["res_kv"], case["res_rope"], case["pool_idx"], case["topk"],
+                              case["slots"], case["mask"], case["ctx"], pool.node_num)
+        print("[test] dump done (bd=%d records=%d)" % (bd, n))
     else:
         n = golden_check(case["host_kv"], case["host_rope"], case["res_kv"], case["res_rope"],
                          case["pool_idx"], case["topk"], case["slots"], case["mask"], case["ctx"])
-    print("[test] golden PASS (bd=%d records=%d perm=%s%s)" % (
-        bd, n, "on" if case["perm"] is not None else "off", " prefill" if prefill else ""))
+    print("[test] golden PASS (bd=%d records=%d perm=%s%s%s)" % (
+        bd, n, "on" if case["perm"] is not None else "off", " prefill" if prefill else "",
+        " dump" if dump else ""))
 
     results = {}
     if mode in ("eager", "both"):
@@ -258,10 +348,14 @@ def main():
     ap.add_argument("--prefill", action="store_true",
                     help="方案6 诊断：池内容用 emsd SegAlloc 预填充图案，跳过批量写（scatter/write_nbi），"
                          "只测 gather 读路径（与 --perm 互斥）")
+    ap.add_argument("--dump", action="store_true",
+                    help="dump 诊断：正常导出后逐记录分类读回值（staging/pattern/zero/other），"
+                         "判写路径落地形态（与 --prefill/--perm 互斥）")
     args = ap.parse_args()
     assert args.query_count > 0 and args.key_len % BLOCK_SIZE == 0 and 0 < args.misses_per_req <= args.query_count, \
         "query_count>0, key_len must be multiple of BLOCK_SIZE(128), 0<misses_per_req<=query_count"
     assert not (args.prefill and args.perm), "--prefill 与 --perm 互斥"
+    assert not (args.dump and (args.prefill or args.perm)), "--dump 与 --prefill/--perm 互斥"
 
     torch.manual_seed(42)
     dev = torch.device("npu", args.device)
@@ -277,10 +371,12 @@ def main():
     print("[test] bs=%d query_count=%d key_len=%d misses_per_req=%d → records=%d rec_bytes=%d moved=%.1f MB" % (
         args.bs, args.query_count, args.key_len, args.misses_per_req,
         case["records"], REC_BYTES, case["records"] * REC_BYTES / 1e6))
-    print("[test] point: block_dim=%d mode=%s repeat=%d perm=%s prefill=%s" % (
-        bd, args.mode, args.repeat, "on" if args.perm else "off", "on" if args.prefill else "off"))
+    print("[test] point: block_dim=%d mode=%s repeat=%d perm=%s prefill=%s dump=%s" % (
+        bd, args.mode, args.repeat, "on" if args.perm else "off",
+        "on" if args.prefill else "off", "on" if args.dump else "off"))
 
-    res = run_bd(bd, case, ip, int(port), args.device, fatbin, args.mode, args.repeat, prefill=args.prefill)
+    res = run_bd(bd, case, ip, int(port), args.device, fatbin, args.mode, args.repeat,
+                 prefill=args.prefill, dump=args.dump)
     moved = case["records"] * REC_BYTES
     for m, us in res.items():
         bw = moved / (us / 1e6) / 1e9
