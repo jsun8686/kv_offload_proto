@@ -103,28 +103,34 @@ class EmsPool:
         self.mc_table = None
         self.seg_base_table = None
         try:
+            # 先收集 peer 描述并导入远端段内存（endpoint 级注册，与配对波次无关；
+            # mem_desc 来自建池应答，import 须先于通道配对——exchangeAllMems 交换依赖）
             peer_descs, ports, tags = [], [], []
             for seg in self.pool.segments:
-                status = self._ems.link_exchange(seg, local_desc, mem_desc, channel_count=n_channels)
-                if status != 0:
-                    raise RuntimeError("link_exchange failed on node {} {}: status={}".format(
-                        seg.node_id, seg.ctrl_ip, status))
-                remote_addr, _size, _t = _cli.mem_import(seg.mem_desc)
-                if remote_addr != seg.seg_base:
-                    raise RuntimeError("seg base mismatch, node {}: ems={} import={}".format(
-                        seg.node_id, seg.seg_base, remote_addr))
                 # remoteEndpoint 必须是该资源节点（server 侧）的 endpoint 描述——
                 # 传本端 local_desc 会让 client 向自己发起建链，channel 永远 READY 不了
                 if not seg.ep_desc:
                     raise RuntimeError("seg {} has no endpoint desc (emsd too old?): ctrl={}:{}".format(
                         seg.node_id, seg.ctrl_ip, seg.ctrl_port))
+                remote_addr, _size, _t = _cli.mem_import(seg.mem_desc)
+                if remote_addr != seg.seg_base:
+                    raise RuntimeError("seg base mismatch, node {}: ems={} import={}".format(
+                        seg.node_id, seg.seg_base, remote_addr))
                 peer_descs.append(seg.ep_desc)
                 ports.append(seg.hcomm_listen_port)
                 tags.append(seg.channel_tag)
 
-            # 每核一次 make_multi_channel_handle：n_seg 条逻辑通道共享该核 Jetty（通道名
-            # tag_g 与 emsd 第 g 条通道同名配对，emsd 零改动；port 全用段监听 base）
-            self.mc = _cli.make_mc(peer_descs, ports, tags)
+            # D2d 波次建链（镜像样例15 时序）：第 g 波先逐段 LINK_EXCHANGE(channel_count=1)
+            # ——emsd 即刻只建本段第 g 条通道（tag_g）——再建该核句柄配对：pending 恒 1↔1，
+            # 波内完成再进下一波。旧"一次声明 N + 逐核建句柄"在首波失衡（emsd 批量 N
+            # vs client 1）→ ch0 配对 7s FAILED、client 死等（bd>=2 实测）。
+            for g in range(n_channels):
+                for seg in self.pool.segments:
+                    status = self._ems.link_exchange(seg, local_desc, mem_desc, channel_count=1)
+                    if status != 0:
+                        raise RuntimeError("link_exchange failed on node {} {}: status={}".format(
+                            seg.node_id, seg.ctrl_ip, status))
+                self.mc.append(_cli.make_mc_core(g, peer_descs, ports, tags))
 
             # launch 用常驻表（int64 device）：CPU 构造再 .to(dev)（避开 torch_npu 直接在
             # NPU 上建 int64 张量的 internal-format 告警，对齐 export 路径既有纪律）

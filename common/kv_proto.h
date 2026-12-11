@@ -137,8 +137,8 @@ struct KvLinkFrame {
     uint8_t endpointDesc[KV_EP_DESC_BUF];
     uint32_t memDescLen;
     uint8_t memDesc[KV_MAX_MEM_DESC];
-    uint32_t channelCount;  // D2a: client 声明所需每段通道数（=blockDim，1..KV_MAX_SEG_CHANNELS），
-                            // emsd 按需开通（server port = base+i），应答通过即开通完毕
+    uint32_t channelCount;  // 本波通道数：D2d 波次建链=每核一波 1（emsd 波次累计命名 tag_g）；
+                            // 旧协议一次声明 N 亦兼容（emsd 单波建 N）。全部 port=base（listen 为 endpoint 级）。
 };
 #pragma pack(pop)
 

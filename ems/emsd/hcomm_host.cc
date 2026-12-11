@@ -268,35 +268,44 @@ int EmsdHcomm::LinkServer(uint32_t segIndex, const uint8_t *peerDesc, uint32_t p
         return KV_ERR_PARAM;
     }
     EmsdSeg &seg = segs_[segIndex];
-    if (seg.linked) {
+    // D2d 波次语义：本波在 base=segChannels 起创建（每核一波 channelCount=1 时 base 即核号 g；
+    // 旧协议单波 N 同样兼容）。多次 LINK_EXCHANGE 允许，累计不越界。
+    const uint32_t base = seg.segChannels;
+    if (base + nChannels > KV_MAX_SEG_CHANNELS) {
+        printf("[emsd][ERROR] LinkServer wave overflow, segIndex=%u base=%u nChannels=%u cap=%u\n", segIndex, base,
+               nChannels, KV_MAX_SEG_CHANNELS);
         return KV_ERR_STATE;
     }
     if (peerDescLen != sizeof(EndpointDesc)) {
         return KV_ERR_PROTO;
     }
     // 导入对端（框架/NPU 侧）内存描述：本端 host 大块对框架可见，框架侧内存对本端可见
-    // （数据面单边直驱仅要求对端可写本段，import 为交换协议完整性保留）
-    CommMem remoteMem{};
-    printf("[emsd] %s LinkServer MemImport enter, segIndex=%u\n", TsNow(), segIndex);
-    HcommResult ret = api_.HcommMemImport(endpoint_, peerMemDesc, peerMemDescLen, &remoteMem);
-    printf("[emsd] %s LinkServer MemImport ret=%d, segIndex=%u\n", TsNow(), ret, segIndex);
-    if (ret != 0) {
-        printf("[emsd][ERROR] MemImport failed, poolId=%u segIndex=%u ret=%d\n", seg.poolId, segIndex, ret);
-        return KV_ERR_HCOMM;
+    // （数据面单边直驱仅要求对端可写本段，import 为交换协议完整性保留）。
+    // 仅首波执行：per-core 波次会重复携带同一张 client memDesc，重复 import 失败（-4 根因）。
+    if (!seg.remoteImported) {
+        CommMem remoteMem{};
+        printf("[emsd] %s LinkServer MemImport enter, segIndex=%u\n", TsNow(), segIndex);
+        HcommResult ret = api_.HcommMemImport(endpoint_, peerMemDesc, peerMemDescLen, &remoteMem);
+        printf("[emsd] %s LinkServer MemImport ret=%d, segIndex=%u\n", TsNow(), ret, segIndex);
+        if (ret != 0) {
+            printf("[emsd][ERROR] MemImport failed, poolId=%u segIndex=%u ret=%d\n", seg.poolId, segIndex, ret);
+            return KV_ERR_HCOMM;
+        }
+        seg.remoteImported = true;
+        seg.peerMemDesc.assign(peerMemDesc, peerMemDesc + peerMemDescLen);
     }
-    seg.remoteImported = true;
-    seg.peerMemDesc.assign(peerMemDesc, peerMemDesc + peerMemDescLen);
-    // D2a per-core channels (client 声明), 官方批量姿势：一次 HcommChannelCreate 传 descs[N]。
-    // 配对规则（源码实证，两轮踩坑沉淀）：
+    // per-core channels（波次创建），配对规则（源码实证，两轮踩坑沉淀）：
     //   1) listen 是 endpoint 级单端口（StartListen→HcommEndpointStartListen 幂等），port=base+i 会被
     //      架空——ch2 永远等不到 60002 上的连接，ChannelCreate 内阻塞 110s 卡死 LINK_EXCHANGE 应答；
     //      故所有通道 port 全部用 base。
     //   2) 多通道的区分维度是 channelName（SocketConfig=(link, port, tag, role)，hccpTag=tag+ip+ip+port）：
     //      每通道 tag 唯一化（tag_i，两端同规则）→ 各自独立 socketMap entry → 按 hccp tag 配对建链。
-    //   3) 逐条独立调用 N 次 (num=1) 时第 2 条在 SocketMgr::GetSocket 撞等自旋 110s——批量是官方姿势。
+    //   3) 波次平衡（样例15 镜像）：emsd 一次性批量建 N 而 client 逐核各建 1 时，首波 pending
+    //      N vs 1 失衡 → ch0 配对 7s FAILED、client 死等（bd>=2 实测）。改为每波（每核）
+    //      exchange 一次、emsd 即刻建 1 条（本波序号 tag_g），client 紧跟建该核句柄——
+    //      pending 恒 1↔1，波内完成再进下一波。
     // Each core submits WQE on its own channel only — concurrent SQ writers on one channel lose WQEs (D2c proven).
-    seg.segChannels = nChannels;
-    const uint32_t nCh = seg.segChannels;
+    const uint32_t nCh = nChannels;
     std::array<HcommChannelDesc, KV_MAX_SEG_CHANNELS> descs{};
     std::array<std::string, KV_MAX_SEG_CHANNELS> chNames{};
     if (HcommChannelDescInit(descs.data(), nCh) != 0) {  // 连续初始化 nCh 个 desc（官方批量语义）
@@ -309,18 +318,22 @@ int EmsdHcomm::LinkServer(uint32_t segIndex, const uint8_t *peerDesc, uint32_t p
         descs[ch].role = HCOMM_SOCKET_ROLE_SERVER;
         descs[ch].port = seg.hcommListenPort;  // 全部用 base：listen 是 endpoint 级，非通道级
         descs[ch].qos = 0;
-        chNames[ch] = seg.channelTag + "_" + std::to_string(ch);  // tag 唯一化（配对键），持有所有权防悬垂
+        chNames[ch] = seg.channelTag + "_" + std::to_string(base + ch);  // tag 唯一化（配对键），持有所有权防悬垂
         descs[ch].channelName = const_cast<char *>(chNames[ch].c_str());
     }
-    printf("[emsd] %s LinkServer ChannelCreate(server,batch) enter, segIndex=%u portBase=%u nChannels=%u\n", TsNow(),
-           segIndex, seg.hcommListenPort, nCh);
+    printf("[emsd] %s LinkServer ChannelCreate(server,wave) enter, segIndex=%u portBase=%u wave=[%u,%u)\n", TsNow(),
+           segIndex, seg.hcommListenPort, base, base + nCh);
     // 端口复用重试：上一 run 的 server 通道刚 ChannelDestroy 时，driver 侧监听 socket 可能尚未完全释放，
     // 立刻同端口重建可能失败；退避重试 3 次（attempt 打日志便于区分是端口残留还是真失败）。
+    // 注意：只清零本波槽位——已建波次的句柄不可动。
+    HcommResult ret = 0;
     for (int attempt = 0; attempt < 3; ++attempt) {
-        seg.channels.fill(0);
-        ret = api_.HcommChannelCreate(endpoint_, COMM_ENGINE_AIV, descs.data(), nCh, seg.channels.data());
-        printf("[emsd] %s LinkServer ChannelCreate(server,batch) ret=%d, segIndex=%u nChannels=%u attempt=%d\n",
-               TsNow(), ret, segIndex, nCh, attempt);
+        for (uint32_t ch = 0; ch < nCh; ++ch) {
+            seg.channels[base + ch] = 0;
+        }
+        ret = api_.HcommChannelCreate(endpoint_, COMM_ENGINE_AIV, descs.data(), nCh, &seg.channels[base]);
+        printf("[emsd] %s LinkServer ChannelCreate(server,wave) ret=%d, segIndex=%u wave=[%u,%u) attempt=%d\n",
+               TsNow(), ret, segIndex, base, base + nCh, attempt);
         if (ret == 0) {
             break;
         }
@@ -329,25 +342,27 @@ int EmsdHcomm::LinkServer(uint32_t segIndex, const uint8_t *peerDesc, uint32_t p
         }
     }
     if (ret != 0) {
-        printf("[emsd][ERROR] ChannelCreate(AIV,server,batch) failed, poolId=%u segIndex=%u portBase=%u nChannels=%u "
+        printf("[emsd][ERROR] ChannelCreate(AIV,server,wave) failed, poolId=%u segIndex=%u portBase=%u wave=[%u,%u) "
                "ret=%d\n",
-               seg.poolId, segIndex, seg.hcommListenPort, nCh, ret);
+               seg.poolId, segIndex, seg.hcommListenPort, base, base + nCh, ret);
         return KV_ERR_HCOMM;
     }
+    seg.segChannels = base + nCh;
     // 创建即返回：server 侧 READY 依赖框架侧 client 通道建链完成后由 hcomm 内部交换推进，
     // 此处阻塞轮询会与 client 侧建链互等（client 需先收到本响应才会发起 ChannelCreate）。
     // READY 以框架侧 client 通道 GetStatus 为准。readyTimeoutSec 保留给联调期诊断开关。
     seg.linked = true;
-    printf("[emsd] LinkServer created, poolId=%u segIndex=%u channels=%u ch0=0x%llx\n", seg.poolId, segIndex, nCh,
-           (unsigned long long)seg.channels[0]);
+    printf("[emsd] LinkServer wave created, poolId=%u segIndex=%u wave=[%u,%u) total=%u ch=0x%llx\n", seg.poolId,
+           segIndex, base, base + nCh, seg.segChannels, (unsigned long long)seg.channels[base]);
     // server 侧状态机驱动线程（非纯诊断）：HcommChannelGetStatus 是建链状态机的推进器
     // （官方 API 文档语义；socket 层 connect 异步结果收割/GetOneSocket 配对均由其触发）。
     // D2a 实测教训：只轮 ch0 时 ch1 的 server 侧 connect 无人收割——tag 永不发给对端，
-    // 配对永不发生（client[1] 永远 IN_PROGRESS）。故必须数组轮询全部 N 条直至 READY。
+    // 配对永不发生（client[1] 永远 IN_PROGRESS）。波次语义下每波线程只轮本波切片
+    // [base, base+nCh)（绝对序号）直至 READY——不触碰其它波次句柄。
     // 状态语义（对齐 MemFabric hcomm_api_wrapper）：READY=0 / IN_PROGRESS=1 / FAILED=2 / TIMEOUT=3。
     {
-        const uint32_t poolId = seg.poolId, segIdx = segIndex, nChs = nCh;
-        std::thread([this, poolId, segIdx, nChs] {
+        const uint32_t poolId = seg.poolId, segIdx = segIndex, nChs = nCh, waveBase = base;
+        std::thread([this, poolId, segIdx, nChs, waveBase] {
             (void)BindDeviceCtx();  // GetStatus 依赖线程私有 device 上下文
             std::array<ChannelHandle, KV_MAX_SEG_CHANNELS> chs{};
             std::array<int32_t, KV_MAX_SEG_CHANNELS> statuses{};
@@ -360,16 +375,15 @@ int EmsdHcomm::LinkServer(uint32_t segIndex, const uint8_t *peerDesc, uint32_t p
                            segIdx);
                     break;
                 }
-                const uint32_t n = seg->segChannels < nChs ? seg->segChannels : nChs;
-                if (n == 0 || n > KV_MAX_SEG_CHANNELS) {
+                if (seg->segChannels < waveBase + nChs) {  // 段被重建（SegRelease 后新段）：本波作废
                     break;
                 }
-                (void)memcpy(chs.data(), seg->channels.data(), n * sizeof(ChannelHandle));
-                const int r = api_.HcommChannelGetStatus(chs.data(), n, statuses.data());
+                (void)memcpy(chs.data(), seg->channels.data() + waveBase, nChs * sizeof(ChannelHandle));
+                const int r = api_.HcommChannelGetStatus(chs.data(), nChs, statuses.data());
                 bool anyFlip = false;
                 bool allReady = true;
                 bool anyTerminal = false;
-                for (uint32_t c = 0; c < n; ++c) {
+                for (uint32_t c = 0; c < nChs; ++c) {
                     if (statuses[c] != lastStatuses[c]) {
                         anyFlip = true;
                         lastStatuses[c] = statuses[c];
@@ -385,8 +399,8 @@ int EmsdHcomm::LinkServer(uint32_t segIndex, const uint8_t *peerDesc, uint32_t p
                     printf("[emsd] %s chStatus poolId=%u segIndex=%u r=%d (0=READY 1=IN_PROGRESS >=2=FAIL: "
                            "2=FAILED 3=TIMEOUT 4=RES_LOC 5=RES_RMT):",
                            TsNow(), poolId, segIdx, r);
-                    for (uint32_t c = 0; c < n; ++c) {
-                        printf(" [%u]=%d", c, statuses[c]);
+                    for (uint32_t c = 0; c < nChs; ++c) {
+                        printf(" [%u]=%d", waveBase + c, statuses[c]);
                     }
                     printf("%s\n", anyFlip ? " FLIP" : "");
                 }

@@ -270,14 +270,13 @@ py::tuple cli_mem_import(const std::string &memDesc)
 }
 
 // 每核建一个多通道句柄（D2d 核心）：核 g 的句柄建在 endpoint[g] 上——nSeg 条逻辑通道
-// （远端段，IS_SHARED_QUEUE=1 共享该核唯一 Jetty/SQ），一次 make_multi_channel_handle
-// 内部批量建链（HcommChannelCreateWithConfig）+ 就绪轮询（impl 固定 120s 上限，
-// 失败终态 >=2 即时报错）+ 设备侧 multi_channel_entity 构建。
-// 通道名 = tag[s] + "_" + g：与 emsd 侧第 g 条通道（tag_i 同规则）逐字节一致，emsd 零改动；
+// 单核建链（D2d 波次）：在 endpoint[g] 上建 multi_channel_handle（nSeg 条逻辑通道，
+// IS_SHARED_QUEUE=1 共享该核唯一 Jetty/SQ）。须按 g=0,1,2,... 顺序调用（g_mcNum==g），
+// 与 emsd 波次序号（第 g 波 exchange 建 tag_g）一一对齐——pending 恒 1↔1，波内完成再进下一波。
+// 通道名 = tag[s] + "_" + g：与 emsd 侧第 g 条通道（tag_i 同规则）逐字节一致；
 // port 全部用段监听 base（listen 是 endpoint 级，配对维度是 channelName）。
-// 返回 [nCores] 个 multi_channel_handle（u64 设备地址，内核 rmt_multi_channels 表元素）。
-std::vector<uint64_t> cli_make_mc(const std::vector<std::string> &peerDescs,
-                                  const std::vector<uint16_t> &ports, const std::vector<std::string> &tags)
+uint64_t cli_make_mc_core(uint32_t g, const std::vector<std::string> &peerDescs,
+                          const std::vector<uint16_t> &ports, const std::vector<std::string> &tags)
 {
     if (!g_inited) {
         throw std::runtime_error("not inited");
@@ -290,47 +289,67 @@ std::vector<uint64_t> cli_make_mc(const std::vector<std::string> &peerDescs,
     if (nSeg == 0) {
         throw std::runtime_error("no segments to link");
     }
-    if (g_mcNum != 0) {
-        throw std::runtime_error("mc already created (destroy_mc first)");
+    if (g >= g_endpointNum) {
+        throw std::runtime_error("core index " + std::to_string(g) + " out of range (endpoints=" +
+                                 std::to_string(g_endpointNum) + ")");
+    }
+    if (g != g_mcNum) {
+        throw std::runtime_error("make_mc_core out of order: g=" + std::to_string(g) +
+                                 " expect=" + std::to_string(g_mcNum) + " (sequential waves required)");
     }
     for (uint32_t s = 0; s < nSeg; ++s) {
         if (peerDescs[s].size() != sizeof(EndpointDesc)) {
             throw std::runtime_error("peer desc size mismatch on seg " + std::to_string(s));
         }
     }
+    std::vector<HcommChannelDesc> descs(nSeg);
+    std::vector<std::string> chNames(nSeg);  // 持有所有权防悬垂
+    if (HcommChannelDescInit(descs.data(), nSeg) != 0) {  // 连续初始化 nSeg 个 desc（官方批量语义）
+        throw std::runtime_error("HcommChannelDescInit failed");
+    }
+    for (uint32_t s = 0; s < nSeg; ++s) {
+        descs[s].remoteEndpoint = *reinterpret_cast<const EndpointDesc *>(peerDescs[s].data());
+        descs[s].notifyNum = 1;
+        descs[s].exchangeAllMems = true;  // 每段单内存，建链时全量交换
+        descs[s].role = HCOMM_SOCKET_ROLE_CLIENT;
+        descs[s].port = ports[s];  // 全部用 base：listen 是 endpoint 级，非通道级
+        descs[s].qos = 0;
+        chNames[s] = tags[s] + "_" + std::to_string(g);  // tag 唯一化（配对键），与 emsd tag_i 同规则
+        descs[s].channelName = const_cast<char *>(chNames[s].c_str());
+    }
+    printf("[cli] %s make_multi_channel_handle(core %u) enter, segs=%u\n", TsNow(), g, nSeg);
+    HcommResult ret = asc::make_multi_channel_handle(g_endpoints[g], descs.data(), nSeg, &g_mc[g]);
+    printf("[cli] %s make_multi_channel_handle(core %u) ret=%d\n", TsNow(), g, ret);
+    if (ret != 0 || g_mc[g] == 0) {
+        for (uint32_t j = 0; j < g; ++j) {  // 失败回滚：销毁已建句柄（通道随句柄批量销毁）
+            (void)asc::destroy_multi_channel_handle(g_mc[j]);
+            g_mc[j] = 0;
+        }
+        g_mcNum = 0;
+        throw std::runtime_error("make_multi_channel_handle(core " + std::to_string(g) + ") ret=" +
+                                 std::to_string(ret) + " (check peer emsd state / readiness log)");
+    }
+    g_mcNum = g + 1;
+    return g_mc[g];
+}
+
+// 全核建链（兼容入口）：内部按波次顺序逐核调用 cli_make_mc_core。
+// 返回 [nCores] 个 multi_channel_handle（u64 设备地址，内核 rmt_multi_channels 表元素）。
+std::vector<uint64_t> cli_make_mc(const std::vector<std::string> &peerDescs,
+                                  const std::vector<uint16_t> &ports, const std::vector<std::string> &tags)
+{
+    if (!g_inited) {
+        throw std::runtime_error("not inited");
+    }
+    if (g_mcNum != 0) {
+        throw std::runtime_error("mc already created (destroy_mc first)");
+    }
     std::vector<uint64_t> handles(g_endpointNum, 0);
     for (uint32_t g = 0; g < g_endpointNum; ++g) {
-        std::vector<HcommChannelDesc> descs(nSeg);
-        std::vector<std::string> chNames(nSeg);  // 持有所有权防悬垂
-        if (HcommChannelDescInit(descs.data(), nSeg) != 0) {  // 连续初始化 nSeg 个 desc（官方批量语义）
-            throw std::runtime_error("HcommChannelDescInit failed");
-        }
-        for (uint32_t s = 0; s < nSeg; ++s) {
-            descs[s].remoteEndpoint = *reinterpret_cast<const EndpointDesc *>(peerDescs[s].data());
-            descs[s].notifyNum = 1;
-            descs[s].exchangeAllMems = true;  // 每段单内存，建链时全量交换
-            descs[s].role = HCOMM_SOCKET_ROLE_CLIENT;
-            descs[s].port = ports[s];  // 全部用 base：listen 是 endpoint 级，非通道级
-            descs[s].qos = 0;
-            chNames[s] = tags[s] + "_" + std::to_string(g);  // tag 唯一化（配对键），与 emsd tag_i 同规则
-            descs[s].channelName = const_cast<char *>(chNames[s].c_str());
-        }
-        printf("[cli] %s make_multi_channel_handle(core %u) enter, segs=%u\n", TsNow(), g, nSeg);
-        HcommResult ret = asc::make_multi_channel_handle(g_endpoints[g], descs.data(), nSeg, &g_mc[g]);
-        printf("[cli] %s make_multi_channel_handle(core %u) ret=%d\n", TsNow(), g, ret);
-        if (ret != 0 || g_mc[g] == 0) {
-            for (uint32_t j = 0; j < g; ++j) {  // 失败回滚：销毁已建句柄（通道随句柄批量销毁）
-                (void)asc::destroy_multi_channel_handle(g_mc[j]);
-                g_mc[j] = 0;
-            }
-            g_mcNum = 0;
-            throw std::runtime_error("make_multi_channel_handle(core " + std::to_string(g) + ") ret=" +
-                                     std::to_string(ret) + " (check peer emsd state / readiness log)");
-        }
-        g_mcNum = g + 1;
-        handles[g] = g_mc[g];
+        handles[g] = cli_make_mc_core(g, peerDescs, ports, tags);
     }
-    printf("[cli] make_mc ok (per-core handles, shared Jetty per core), cores=%u segs=%u\n", g_endpointNum, nSeg);
+    printf("[cli] make_mc ok (per-core handles, shared Jetty per core), cores=%u segs=%u\n", g_endpointNum,
+           static_cast<uint32_t>(peerDescs.size()));
     return handles;
 }
 
@@ -388,6 +407,8 @@ PYBIND11_MODULE(_cli, m)
     m.def("mem_desc", &cli_mem_desc);
     m.def("mem_import", &cli_mem_import, py::arg("mem_desc"));
     m.def("make_mc", &cli_make_mc, py::arg("peer_descs"), py::arg("ports"), py::arg("tags"));
+    m.def("make_mc_core", &cli_make_mc_core, py::arg("g"), py::arg("peer_descs"), py::arg("ports"),
+          py::arg("tags"));
     m.def("destroy_mc", &cli_destroy_mc);
     m.def("close", &cli_close);
 }
